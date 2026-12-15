@@ -53,6 +53,30 @@ python -m densesegmllm.evaluation.swap outputs/rules-paired/step-000006 --rules 
 
 `--rules` 使用成对清单内的实际提示与编码。默认提供完整目标回答，`--generate` 让模型自由生成。记录触发率、完整回答 token 匹配率、两个方向的前景 IoU 和同时正确率。分割始终按任务指定的映射计分。测试表格生成时换用对应检查点和 dev_echo 或 dev_assign，生成长度建议至少 32。单向 fixed 清单不能用于成对诊断。
 
+### 从原始标注生成 VLM 训练分片
+
+从仓库根目录执行。准备 `data/raw/` 下的 refcoco_annotations.zip、refclef.zip、annotations_trainval2014.zip、ReasonSeg.zip、saiapr_tc-12.zip 和 train2014.zip。解压和生成命令只写新目录，已有数据可直接从检查命令开始。若未创建小样本开发集，可省略 `--exclude data/pilot/dev.jsonl`。
+
+```bash
+python -m pip install -e ".[vlm]"
+python tools/data/unpack_annotations.py data/raw data/unpacked
+python -m tools.data.prepare_vlm data/unpacked data/raw/train2014.zip data/vlm --exclude data/pilot/dev.jsonl
+python -m tools.data.audit_vlm data/vlm --size 512 --max-seq-len 1024
+```
+
+每个来源的 `index.json` 记录分片文件名和行数。每片最多 2048 行，保留相邻正反指令。每行含 `messages`、`images`、`classes`、`symbols`、`mask` 等字段。类别顺序对应掩码索引，`symbols` 给出本轮任务的数字映射。图片路径以索引目录为基准，COCO 用 `压缩包路径::成员路径` 按需读取。掩码为压缩 RLE 或 PNG，255 为忽略区。其他框架需适配图片加载、空间监督和专家前向。
+
+- RefCOCO / RefCOCO+ 用 UNC，RefCOCOg 用 UMD，RefCLEF 用 UNC。只使用 train，跨三个 COCO 指代库按图片排除所选划分的验证集与测试集。原始 Google、Berkeley 等其他划分保留在解压目录中。
+- COCO 使用训练集实例标注合并同类目标，忽略同类 crowd 区域，生成 8/3 和 3/8。通用字幕与关键点仅解压。指代与 ReasonSeg 使用 0/1 和 1/0。
+- ReasonSeg 只转换 train，跳过 flag，保留 ignore。问题与掩码已配对，不生成解释。单独存放，默认不进首轮训练。
+
+单卡试验配置共 100 次更新、800 条采样，使用 5 个非推理分割来源。单来源试跑可替换为第二行命令。分片限制读取内存。每次只送一张图，限制序列长度并分块计算词表，超长时在视觉前向前报错，保留完整指令与监督标记。
+
+```bash
+python -m densesegmllm.training.train --recipe configs/train/rules_vlm.toml --max-seq-len 1024 --chunk 64 --output outputs/rules-vlm
+python -m densesegmllm.training.train --manifest data/vlm/coco/index.json --mapping rules --steps 1 --accum 2 --lora-rank 8 --lr 1e-4 --lora-lr 1e-4 --chunk 64 --max-seq-len 1024 --output outputs/vlm-coco-check
+```
+
 ### 联合训练（后续可选）
 
 准备四个 JSONL 清单，图像和掩码路径相对于各自清单。以下是每个文件的一行示例。正式训练前按图像和场景排除验证、测试样本。

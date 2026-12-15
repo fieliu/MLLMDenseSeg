@@ -1,0 +1,39 @@
+# Single-GPU pilot. Paired segmentation only, no general QA or reasoning.
+[train]
+steps = 100
+accum = 8
+lr = 0.0001
+warmup = 0.05
+text_weight = 1.0
+lora_rank = 8
+lora_lr = 0.00005
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcoco/index.json"
+count = 200
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcoco+/index.json"
+count = 200
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcocog/index.json"
+count = 160
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refclef/index.json"
+count = 80
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/coco/index.json"
+count = 160
+mapping = "rules"

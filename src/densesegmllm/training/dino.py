@@ -46,6 +46,12 @@ class Mixture:
         # A single source needs only its row shuffle, never a second cycle shuffle.
         if source == -1 and len(self.sources) == 1 and self.paired_sources:
             return range(n)
+        if (source == -1 and len(self.paired_sources) == len(self.sources)
+                and all(count % 2 == 0 for _, _, count in self.sources)):
+            # Keep both directions within the same optimizer update when mixing sources.
+            pairs = list(range(0, n, 2))
+            random.Random(f"{self.seed}/pairs/{epoch}").shuffle(pairs)
+            return [j for i in pairs for j in (i, i + 1)]
         stride = 2 if source in self.paired_sources else 1
         indices = list(range(0, n, stride))
         rng = random.Random(f"{self.seed}/{source}/{epoch}")
