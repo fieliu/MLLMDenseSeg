@@ -60,6 +60,9 @@ def read_rule(row):
 
 
 def paired(rows):
+    from .shards import ShardedRows
+    if isinstance(rows, ShardedRows):
+        return True
     if rows is None or len(rows) % 2:
         return False
     keys = ("image", "mask", "classes", "query", "mode", "reverse")

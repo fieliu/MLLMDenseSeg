@@ -44,6 +44,8 @@ def options():
     p.add_argument("--width", type=int)
     p.add_argument("--size", type=int)
     p.add_argument("--chunk", type=int, default=64)
+    p.add_argument("--max-seq-len", type=int, default=1024,
+                   help="DINO prompt, expanded visual positions and supervised answer combined")
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--attention", choices=("sdpa", "flash_attention_2"), default="sdpa")
     p.add_argument("--precision", choices=("bf16", "no"), default="bf16")
@@ -74,7 +76,7 @@ def options():
             setattr(args, key, tiny if args.smoke else real)
     if args.size < 64 or args.size % 32 or args.width % 4:
         p.error("size must be >=64 and divisible by 32, width divisible by 4")
-    if min(args.chunk, args.accum, args.steps, args.width, args.save_every, args.lr) <= 0:
+    if min(args.max_seq_len, args.chunk, args.accum, args.steps, args.width, args.save_every, args.lr) <= 0:
         p.error("Training parameters must be positive")
     if args.smoke_vocab < 256:
         p.error("Smoke vocabulary must contain at least 256 tokens")
@@ -131,13 +133,15 @@ def main():
     for key in ("resume", "output", "save_every", "init_from", "recipe"):
         config.pop(key)
     if not v1:
-        for key in ("sources", "text_weight", "lora_rank", "lora_lr", "injection"):
+        for key in ("sources", "text_weight", "lora_rank", "lora_lr", "injection", "max_seq_len"):
             config.pop(key)
         if args.warmup == .05:
             config.pop("warmup")
     start = 0
     if args.resume:
         state = json.loads((args.resume / "run.json").read_text(encoding="utf-8"))
+        if v1:
+            state["config"].setdefault("max_seq_len", 1024)
         if state["config"] != config:
             raise ValueError("Resume requires the original data, model and schedule settings")
         start = state["step"]
@@ -187,7 +191,8 @@ def main():
             with acc.accumulate(net):
                 with acc.autocast():
                     if v1:
-                        loss, stats = supervised_step(net, towers, sample, args.chunk, args.text_weight)
+                        loss, stats = supervised_step(net, towers, sample, args.chunk, args.text_weight,
+                                                      args.max_seq_len)
                     else:
                         loss, stats = legacy_step(net, towers, sample, args.chunk)
                 acc.backward(loss)

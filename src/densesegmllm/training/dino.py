@@ -12,6 +12,7 @@ from torch.utils.checkpoint import checkpoint
 
 from ..data.segmentation import SegmentationData, prepare_image
 from ..data.rules import examples, paired, read_rule
+from ..data.shards import ShardedRows
 from ..models.dino import MARKER, DinoSegmenter, eos_id, response_ids
 from ..models.heads.vocabulary import dense_loss
 
@@ -28,6 +29,8 @@ class Mixture:
                 raise ValueError("Expected seg/list/qa and a positive count")
             data = SegmentationData(None if smoke else src["manifest"], size,
                                     src.get("mapping", "fixed"), seed)
+            if isinstance(data.rows, ShardedRows) and data.mapping != "rules":
+                raise ValueError("Use --mapping rules with VLM shard indexes")
             if data.mapping not in ("fixed", "swap", "random", "rules"):
                 raise ValueError("Invalid mapping")
             if data.mapping == "rules" and kind != "seg":
@@ -107,7 +110,7 @@ def _text_ce(h, table, y):
     return F.cross_entropy(logits.float(), y, reduction="sum")
 
 
-def supervised_step(net, towers, sample, chunk, text_weight):
+def supervised_step(net, towers, sample, chunk, text_weight, max_seq_len=1024):
     rgb, labels, prompt, symbols, answer = sample
     prefix, codes = towers.encode(prompt, symbols)
     is_seg = labels is not None
@@ -116,6 +119,9 @@ def supervised_step(net, towers, sample, chunk, text_weight):
     end = response_ids(towers, MARKER) if is_seg else [eos_id(towers)]
     target = prefix.new_tensor(response_ids(towers, answer) + end)
     ids = torch.cat((prefix, target[None]), dim=1)
+    if ids.size(1) > max_seq_len:
+        raise ValueError(f"Sequence length {ids.size(1)} exceeds --max-seq-len {max_seq_len} "
+                         "including image tokens. Refusing to truncate the mapping or marker.")
     features, hidden = net(towers, towers.extract(rgb), ids, segment=is_seg)
     table = towers.qwen.lm_head.weight
     text_ce = hidden.new_zeros((), dtype=torch.float32)

@@ -7,6 +7,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+from .shards import ShardedRows, open_example
 
 
 def prepare_image(image, mask, size, n_classes):
@@ -38,6 +39,9 @@ class SegmentationData(torch.utils.data.Dataset):
             self.rows = None
             return
         self.root = Path(manifest).parent
+        if Path(manifest).name == "index.json":
+            self.rows = ShardedRows(manifest)
+            return
         with open(manifest, encoding="utf-8-sig") as f:
             self.rows = [json.loads(line) for line in f if line.strip()]
         if not self.rows:
@@ -58,7 +62,7 @@ class SegmentationData(torch.utils.data.Dataset):
         else:
             row = self.rows[i]
             classes, query = row["classes"], row["query"]
-            with Image.open(self.root / row["image"]) as image, Image.open(self.root / row["mask"]) as mask:
+            with open_example(self.root, row) as (image, mask):
                 x, y = prepare_image(image, mask, self.size, len(classes))
         if not 2 <= len(classes) <= 10 or len(set(classes)) != len(classes):
             raise ValueError("Expected 2 to 10 distinct class names, background first")
