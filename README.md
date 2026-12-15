@@ -23,7 +23,37 @@ python tools/data/prepare_refcoco.py data/raw data/pilot --images 32
 python -m densesegmllm.training.train --variant DINO-B --manifest data/pilot/train.jsonl --steps 10 --accum 1 --gradient-checkpointing --output outputs/dino-b-pilot
 ```
 
-### 联合训练
+### 先做纯规则分割实验
+
+用上一步导出的 RefCOCO 训练集构造提示、数字和目标回答。图像、指代表达和掩码沿用原标注，无需调用大模型。以下实验从头训练新增模块和 rank 8 LoRA，不混通用问答，不训练解释文本。原始 LM Head 保持冻结。
+
+```bash
+python tools/data/prepare_rules.py data/pilot/train.jsonl data/rules --dev-images 8
+python -m densesegmllm.training.train --mapping rules --manifest data/rules/train_fixed.jsonl --steps 4 --accum 1 --lora-rank 8 --lr 1e-4 --lora-lr 1e-4 --text-weight 1 --chunk 128 --output outputs/rules-fixed
+python -m densesegmllm.training.train --mapping rules --manifest data/rules/train_paired.jsonl --steps 6 --accum 2 --lora-rank 8 --lr 1e-4 --lora-lr 1e-4 --text-weight 1 --chunk 128 --init-from outputs/rules-fixed/step-000004 --output outputs/rules-paired
+```
+
+以上步数只验证训练流程。生成器按图像划分，最后 8 张不同图片留出。每条样本的 `symbols` 按掩码类别顺序排列，文本标记只监督一次。使用单清单成对训练时，每次将正反两条分配给相邻微批次。单卡用偶数梯度累积步数可让每次更新同时看到两个方向。
+
+| 清单后缀 | 输入 | 目标回答 |
+| --- | --- | --- |
+| fixed | 给定 outside=0、target=1 | `<SEG>` |
+| paired | 同图同目标，0/1 与 1/0 各一次 | `<SEG>` |
+| random | 其他数字组合，打乱表格行序并配对交换 | `<SEG>` |
+| echo | 提供完整映射，要求按标准顺序复述 | 映射表及 `<SEG>` |
+| assign | 提供起始数字及类别顺序，要求连续编号 | 按规则生成映射表及 `<SEG>` |
+| heldout | 只在验证集提供 3/7 与 7/3 | `<SEG>` |
+
+验证阶段先检查 paired，通过后再用 random、echo 和 assign 各自的清单续训。assign 验证按规则编号，类别名称已给出。heldout 留出的是数字组合，单个 3、7 可出现在其他训练组合中。
+
+```bash
+python -m densesegmllm.evaluation.swap outputs/rules-paired/step-000006 --rules --manifest data/rules/dev_paired.jsonl
+python -m densesegmllm.evaluation.swap outputs/rules-paired/step-000006 --rules --manifest data/rules/dev_paired.jsonl --generate --max-tokens 8
+```
+
+`--rules` 使用成对清单内的实际提示与编码。默认提供完整目标回答，`--generate` 让模型自由生成。记录触发率、完整回答 token 匹配率、两个方向的前景 IoU 和同时正确率。分割始终按任务指定的映射计分。测试表格生成时换用对应检查点和 dev_echo 或 dev_assign，生成长度建议至少 32。单向 fixed 清单不能用于成对诊断。
+
+### 联合训练（后续可选）
 
 准备四个 JSONL 清单，图像和掩码路径相对于各自清单。以下是每个文件的一行示例。正式训练前按图像和场景排除验证、测试样本。
 

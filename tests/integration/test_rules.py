@@ -43,3 +43,40 @@ def test_rules(tmp_path):
     record["answer"] = "wrong"
     with pytest.raises(ValueError):
         read_rule(record)
+
+
+def test_paired_rule_evaluation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from densesegmllm.data.rules import examples
+    from densesegmllm.evaluation import swap
+
+    Image.new("RGB", (64, 64)).save(tmp_path / "x.png")
+    Image.new("L", (64, 64), 1).save(tmp_path / "y.png")
+    row = dict(image="x.png", mask="y.png", classes=["outside", "target"], query="Segment object.")
+    pair = [r for group, r in examples(row, 0, 17) if group == "assign"]
+    manifest = tmp_path / "dev.jsonl"
+    manifest.write_text("".join(json.dumps(r) + "\n" for r in pair))
+    config = dict(smoke=False, variant="DINO-B", precision="no", seed=17, size=64, chunk=8)
+    (tmp_path / "run.json").write_text(json.dumps(dict(config=config)))
+    prompts = []
+
+    def encode(prompt, codes):
+        prompts.append(prompt)
+        return torch.tensor([[0]]), torch.tensor(codes)
+
+    class Model(torch.nn.Module):
+        def generate(self, towers, visual, ids, max_tokens, chunk):
+            i = len(prompts) - 1
+            r = pair[i]
+            tokens = swap.response_ids(towers, r["answer"] if i == 0 else MARKER)
+            return tokens, torch.full((1, 16), r["symbols"][1])
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(swap, "FrozenTowers", lambda *args: SimpleNamespace(
+        extract=lambda rgb: rgb, tokenizer=None, encode=encode))
+    monkeypatch.setattr(swap, "build_model", lambda *args: Model())
+    monkeypatch.setattr(swap, "load_model", lambda *args: None)
+    report = swap.evaluate(tmp_path, manifest, [0, 1], 1, generate=True, rules=True)
+    assert prompts == [r["prompt"] for r in pair]
+    assert report["answer_exact"] == .5 and report["trigger_rate"] == 1.
+    assert report["both_correct"] == 1. and report["swapped_grid_fg_iou"] == 1.
