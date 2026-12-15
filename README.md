@@ -4,18 +4,23 @@
 
 ## DINO V1
 
+默认主模型为 `DINO-B`，采用 `--injection premerge`。在 Qwen 原始 Merger 前做一次融合，计算 `F = Qwen_patch + α × MLP(LN(DINO_patch))`。α 为可训练标量，初值为 0.02。两路输入均取视觉编码器末层，DINOv3 固定为 ViT-B/16，变体名称只区分专家结构。
+
+- 语言分支将 F 按原生 2×2 顺序交给冻结 Merger。512×512 图像产生 256 个语言模型视觉 Token。
+- 密集分支直接投影同一个 F，保留 1024 个位置并加入二维位置编码。生成 `<SEG>` 后，六层专家依次读取 Qwen 六个全注意力层的上下文隐藏状态，每层只更新密集查询。默认宽 512，8 个头。
+
 | `--variant` | 读取的 Qwen3.5 层（从 1 计数） | 分割模块 |
 | --- | --- | --- |
 | DINO-Base | 24 | 一次交叉注意力 |
-| DINO-S | 8、16、24 | 三层双向联合注意力，建议先跑 |
-| DINO-B | 4、8、12、16、20、24 | 六层双向联合注意力 |
+| DINO-S | 8、16、24 | 三层联合注意力，对照 |
+| DINO-B | 4、8、12、16、20、24 | 六层联合注意力，默认主模型 |
 
 使用下方的安装命令安装依赖。模型目录为 `weights/Qwen3.5-2B` 和 `weights/dinov3-vitb16`，可用 `--weights` 替换。DINO 版本无需深度数据或 MoGe。以下命令从仓库根目录执行，输出目录需为空。
 
 ```bash
-python -m densesegmllm.training.train --variant DINO-S --smoke --steps 2 --output outputs/dino-smoke
+python -m densesegmllm.training.train --variant DINO-B --smoke --steps 2 --output outputs/dino-b-smoke
 python tools/data/prepare_refcoco.py data/raw data/pilot --images 32
-python -m densesegmllm.training.train --variant DINO-S --manifest data/pilot/train.jsonl --steps 10 --accum 1 --gradient-checkpointing --output outputs/dino-pilot
+python -m densesegmllm.training.train --variant DINO-B --manifest data/pilot/train.jsonl --steps 10 --accum 1 --gradient-checkpointing --output outputs/dino-b-pilot
 ```
 
 ### 联合训练
@@ -29,20 +34,22 @@ python -m densesegmllm.training.train --variant DINO-S --manifest data/pilot/tra
 单卡默认每次更新累积 32 个样本。多卡时把 `--accum` 改为 32 除以进程数。每阶段用新目录，跨阶段用 `--init-from` 转移模型参数，同阶段中断用 `--resume` 恢复优化器和进度。另两个版本使用各自的输出和初始化目录。
 
 ```bash
-python -m densesegmllm.training.train --variant DINO-S --recipe configs/train/dino_u1.toml --output outputs/s-u1 --gradient-checkpointing
-python -m densesegmllm.training.train --variant DINO-S --recipe configs/train/dino_u2.toml --init-from outputs/s-u1/step-001000 --output outputs/s-u2 --gradient-checkpointing
-python -m densesegmllm.training.train --variant DINO-S --recipe configs/train/dino_u3.toml --init-from outputs/s-u2/step-005000 --output outputs/s-u3 --gradient-checkpointing
+python -m densesegmllm.training.train --variant DINO-B --recipe configs/train/dino_u1.toml --output outputs/b-u1 --gradient-checkpointing
+python -m densesegmllm.training.train --variant DINO-B --recipe configs/train/dino_u2.toml --init-from outputs/b-u1/step-001000 --output outputs/b-u2 --gradient-checkpointing
+python -m densesegmllm.training.train --variant DINO-B --recipe configs/train/dino_u3.toml --init-from outputs/b-u2/step-005000 --output outputs/b-u3 --gradient-checkpointing
 ```
 
-`--recipe` 的各来源独立设定采样数和编号方式，`--mapping` 仅用于单清单训练。默认在语言层 1、2、3 输出的图像位置注入残差。`--injection input` 改为输入端注入，`--injection full` 改为第 4、8、12 层。训练中分割回答以原词表编码的 `<SEG>` 结尾。U1 由程序提供标记，U2、U3 对回答和标记进行文本监督。
+`--recipe` 的各来源独立设定采样数和编号方式，`--mapping` 仅用于单清单训练。旧版对照使用 `--injection early` 在语言层 1、2、3 输出的图像位置注入残差。`--injection input` 改为输入端注入，`--injection full` 改为第 4、8、12 层。旧版 DINO-S 断点续训需显式指定 `--variant DINO-S --injection early`，新架构请重新训练。
+
+训练中分割回答以原词表编码的 `<SEG>` 结尾。U1 由程序提供标记，U2、U3 对回答和标记进行文本监督。
 
 ### 二值数字交换诊断
 
 第一条命令提供正确触发标记，第二条命令让模型自由生成并报告触发率。未触发的样本按预测失败计入。只有指定的两位数字参与计分，预测时所有词表位置都能获胜。
 
 ```bash
-python -m densesegmllm.evaluation.swap outputs/s-u3/step-000500 --manifest data/manifests/ref_dev.jsonl --digits 7 3
-python -m densesegmllm.evaluation.swap outputs/s-u3/step-000500 --manifest data/manifests/ref_dev.jsonl --digits 7 3 --generate
+python -m densesegmllm.evaluation.swap outputs/b-u3/step-000500 --manifest data/manifests/ref_dev.jsonl --digits 7 3
+python -m densesegmllm.evaluation.swap outputs/b-u3/step-000500 --manifest data/manifests/ref_dev.jsonl --digits 7 3 --generate
 ```
 
 ## 本地验证

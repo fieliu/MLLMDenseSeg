@@ -47,6 +47,13 @@ class FrozenTowers:
             self.qwen = Qwen3_5ForConditionalGeneration.from_pretrained(
                 path, dtype=dtype, local_files_only=True, attn_implementation=args.attention)
         self.qwen.to(device, dtype).eval().requires_grad_(False)
+        self.deferred_merger = None
+        if args.variant.startswith("DINO-") and getattr(args, "injection", "premerge") == "premerge":
+            # The HF ViT calls its merger unconditionally. Keep the original frozen
+            # module outside extract() so it runs once, with gradients to the fusion.
+            visual = self.qwen.model.visual
+            self.deferred_merger = visual.merger
+            visual.merger = torch.nn.Identity()
         if args.gradient_checkpointing:
             lm = self.qwen.model.language_model
             lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -113,7 +120,13 @@ class FrozenTowers:
                 result = self.moge.infer(rgb, num_tokens=1200, force_projection=True, apply_mask=True)
                 xyz, valid = result["points"], result["mask"]
             stats = point_stats(xyz[None], valid[None], s)
-        return features.float(), vis.pooler_output, stats
+        return features.float(), None if self.deferred_merger is not None else vis.pooler_output, stats
+
+    def merge_fused(self, fused):
+        """Restore Qwen's contiguous 2x2 patch groups from the row-major dense grid."""
+        s = self.grid_size
+        grouped = fused.reshape(s // 2, 2, s // 2, 2, -1).permute(0, 2, 1, 3, 4)
+        return self.deferred_merger(grouped.reshape(s * s, -1).to(self.dtype))
 
     def language_inputs(self, ids, merged):
         q = self.qwen

@@ -83,7 +83,7 @@ def grid_encoding(side, width):
 
 class DinoSegmenter(nn.Module):
     """One image, unpadded context. Only adapters, experts and optional LoRA train."""
-    def __init__(self, towers, variant, width, lora_rank=0, injection="early"):
+    def __init__(self, towers, variant, width, lora_rank=0, injection="premerge"):
         super().__init__()
         if variant not in VARIANTS or width % 8 or towers.geometry:
             raise ValueError("DINO V1 requires a DINO variant, width divisible by 8 and no depth")
@@ -94,14 +94,22 @@ class DinoSegmenter(nn.Module):
         if full != (4, 8, 12, 16, 20, 24):
             raise ValueError(f"Expected Qwen3.5-2B full attention schedule, got {full}")
         self.read_layers = {"DINO-Base": full[-1:], "DINO-S": full[1::2], "DINO-B": full}[variant]
-        self.inject_layers = {"early": (1, 2, 3), "input": (0,), "full": (4, 8, 12)}[injection]
+        self.inject_layers = {"premerge": (), "early": (1, 2, 3), "input": (0,), "full": (4, 8, 12)}[injection]
+        self.premerge = injection == "premerge"
+        if self.premerge != (towers.deferred_merger is not None):
+            raise ValueError("Backbones and segmenter must use the same merger placement")
         self.q_dim = cfg.vision_config.hidden_size
         d_dim = towers.dino.config.hidden_size
         self.q_align = nn.Sequential(nn.LayerNorm(self.q_dim), nn.Linear(self.q_dim, width))
-        self.d_align = nn.Sequential(nn.LayerNorm(d_dim), nn.Linear(d_dim, width))
-        self.fuse = nn.Sequential(nn.Linear(width * 2, width), nn.GELU(), nn.LayerNorm(width))
-        self.inject = nn.ModuleList(nn.Linear(width, language) for _ in self.inject_layers)
-        self.scales = nn.Parameter(torch.full((len(self.inject_layers),), 0.02))
+        if self.premerge:
+            self.d_align = nn.Sequential(nn.LayerNorm(d_dim), nn.Linear(d_dim, width),
+                                         nn.GELU(), nn.Linear(width, self.q_dim))
+            self.scales = nn.Parameter(torch.tensor([0.02]))
+        else:
+            self.d_align = nn.Sequential(nn.LayerNorm(d_dim), nn.Linear(d_dim, width))
+            self.fuse = nn.Sequential(nn.Linear(width * 2, width), nn.GELU(), nn.LayerNorm(width))
+            self.inject = nn.ModuleList(nn.Linear(width, language) for _ in self.inject_layers)
+            self.scales = nn.Parameter(torch.full((len(self.inject_layers),), 0.02))
         self.register_buffer("position", grid_encoding(towers.grid_size, width), persistent=False)
         self.blocks = nn.ModuleList(DenseBlock(width, language, baseline=variant == "DINO-Base")
                                     for _ in self.read_layers)
@@ -113,8 +121,12 @@ class DinoSegmenter(nn.Module):
                 for linear in (attn.q_proj, attn.v_proj):
                     self.lora.append(LowRank(linear, lora_rank))
 
-    def align(self, visual):
+    def align(self, towers, visual):
         pre, merged, _ = visual
+        if self.premerge:
+            # Share one high-resolution grid. Only the language path reduces resolution.
+            fused = pre[..., :self.q_dim] + self.scales * self.d_align(pre[..., self.q_dim:])
+            return self.q_align(fused) + self.position, towers.merge_fused(fused), {}
         q = self.q_align(pre[..., :self.q_dim])
         d = self.d_align(pre[..., self.q_dim:])
         fine = self.fuse(torch.cat((q, d), dim=-1))
@@ -170,14 +182,14 @@ class DinoSegmenter(nn.Module):
 
     def forward(self, towers, visual, ids, *, segment=True):
         """Teacher forcing. ids include the answer prefix up to and including <SEG>."""
-        fine, merged, residuals = self.align(visual)
+        fine, merged, residuals = self.align(towers, visual)
         hidden, states, _ = self._language(towers, ids, merged, residuals)
         return (self.readout(fine, states) if segment else None), hidden
 
     @torch.no_grad()
     def generate(self, towers, visual, prompt_ids, max_tokens=64, chunk=64):
         """Greedy, single-image generation. No forced mask when the marker is absent."""
-        fine, merged, residuals = self.align(visual)
+        fine, merged, residuals = self.align(towers, visual)
         marker = response_ids(towers, MARKER)
         table = towers.qwen.lm_head.weight
         tokens, history, cache = [], [[] for _ in self.blocks], None

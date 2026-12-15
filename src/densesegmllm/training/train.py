@@ -26,9 +26,9 @@ def options():
     data.add_argument("--manifest", type=Path)
     data.add_argument("--smoke", action="store_true", help="Random tiny models and synthetic data")
     p.add_argument("--smoke-vocab", type=int, default=248320)
-    p.add_argument("--variant", choices=("B0", "B1", "B2", "B4", *VARIANTS), required=True)
+    p.add_argument("--variant", choices=("B0", "B1", "B2", "B4", *VARIANTS), default="DINO-B")
     p.add_argument("--mapping", choices=("fixed", "swap", "random"), default="fixed")
-    p.add_argument("--injection", choices=("early", "input", "full"), default="early")
+    p.add_argument("--injection", choices=("premerge", "early", "input", "full"), default="premerge")
     p.add_argument("--init-from", type=Path)
     p.add_argument("--text-weight", type=float, default=1.)
     p.add_argument("--lora-rank", type=int, default=0)
@@ -152,7 +152,7 @@ def main():
     if args.init_from and not args.resume:
         initialize(net, args.init_from, args)
     if v1:
-        acc.print(f"inject={net.inject_layers} read={net.read_layers} "
+        acc.print(f"injection={args.injection} inject_layers={net.inject_layers} read={net.read_layers} "
                   f"trainable={sum(p.numel() for p in net.parameters()):,}")
     groups = [dict(params=[p for n, p in net.named_parameters() if not n.startswith("lora.")],
                    peak_lr=args.lr)]

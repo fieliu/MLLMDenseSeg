@@ -11,10 +11,10 @@ from densesegmllm.models.dino import DinoSegmenter, MARKER, response_ids
 from densesegmllm.training.dino import Mixture, supervised_step
 
 
-def fixture(variant="DINO-S", injection="early", rank=0, checkpoint=False):
+def fixture(variant="DINO-B", injection="premerge", rank=0, checkpoint=False):
     torch.manual_seed(12)
     args = SimpleNamespace(variant=variant, size=64, smoke=True, smoke_vocab=256,
-                           attention="sdpa", gradient_checkpointing=checkpoint)
+                           attention="sdpa", gradient_checkpointing=checkpoint, injection=injection)
     t = FrozenTowers(args, "cpu", torch.float32)
     m = DinoSegmenter(t, variant, 32, rank, injection)
     return t, m, SegmentationData(None, 64, "random", 5)[0]
@@ -24,6 +24,7 @@ def fixture(variant="DINO-S", injection="early", rank=0, checkpoint=False):
     ("DINO-Base", (24,), "input"),
     ("DINO-S", (8, 16, 24), "early"),
     ("DINO-B", (4, 8, 12, 16, 20, 24), "full"),
+    ("DINO-B", (4, 8, 12, 16, 20, 24), "premerge"),
 ])
 def test_dino_gradients(variant, layers, inject):
     t, m, sample = fixture(variant, inject, rank=4, checkpoint=True)
@@ -33,10 +34,37 @@ def test_dino_gradients(variant, layers, inject):
     assert stats[-1] == 1 and torch.isfinite(loss)
     assert all(p.grad is None for p in t.qwen.parameters())
     assert all(p.grad is None for p in t.dino.parameters())
+    if inject == "premerge":
+        assert all(not p.requires_grad and p.grad is None for p in t.deferred_merger.parameters())
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in m.parameters())
     assert m.scales.grad.abs().min() > 0
     assert m.lora[0].up.weight.grad.norm() > 0
     assert all(block.context_kv.weight.grad.norm() > 0 for block in m.blocks)
+
+
+@torch.no_grad()
+def test_shared_grid_and_original_merger():
+    # Identical frozen weights in both fixtures. The original HF merger processes
+    # the native patch order in the reference pass.
+    ref, _, _ = fixture(injection="early")
+    t, m, (rgb, *_) = fixture()
+    expected = ref.extract(rgb)[1]
+    inputs = []
+    t.deferred_merger.register_forward_pre_hook(lambda _, args: inputs.append(args[0]))
+    visual = t.extract(rgb)
+    assert visual[1] is None and not inputs
+    pre = visual[0]
+    q, d = pre.split(m.q_dim, dim=-1)
+    fine, merged, residuals = m.align(t, visual)
+    assert not residuals and not m.inject_layers and len(inputs) == 1
+    fused = q + m.scales * m.d_align(d)
+    torch.testing.assert_close(fine, m.q_align(fused) + m.position)
+    torch.testing.assert_close(inputs[0].reshape(2, 2, 2, 2, -1).transpose(1, 2).reshape_as(q), fused)
+    assert fine.shape == (1, 16, 32) and merged.shape == (4, 64)
+    m.scales.zero_()
+    q_only, original, _ = m.align(t, visual)
+    torch.testing.assert_close(original, expected)
+    assert not torch.allclose(fine, q_only) and not torch.allclose(merged, original)
 
 
 def test_qa_does_not_run_expert():
@@ -45,6 +73,8 @@ def test_qa_does_not_run_expert():
     loss.backward()
     assert stats.sum() == 0 and loss > 0
     assert m.blocks[0].q.weight.grad is None
+    assert m.d_align[-1].weight.grad.norm() > 0
+    assert m.scales.grad.abs().min() > 0
     assert m.lora[-1].up.weight.grad.norm() > 0
 
 
@@ -53,7 +83,7 @@ def test_cache_matches_full_forward_and_marker_gates_readout(monkeypatch):
     t, m, (rgb, _, prompt, symbols) = fixture()
     visual = t.extract(rgb)
     ids, _ = t.encode(prompt, symbols)
-    _, merged, residuals = m.align(visual)
+    _, merged, residuals = m.align(t, visual)
     prefix, first, cache = m._language(t, ids, merged, residuals, generate=True)
     more = torch.cat((ids, ids.new_tensor([[42]])), 1)
     last, next_states, _ = m._language(t, more, merged, residuals, cache=cache, generate=True)
