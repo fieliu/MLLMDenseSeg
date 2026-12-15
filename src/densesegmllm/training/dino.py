@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import random
 
-from PIL import Image
 from safetensors.torch import load_model
 import torch
 import torch.nn.functional as F
@@ -12,7 +11,7 @@ from torch.utils.checkpoint import checkpoint
 
 from ..data.segmentation import SegmentationData, prepare_image
 from ..data.rules import examples, paired, read_rule
-from ..data.shards import ShardedRows
+from ..data.shards import ShardedRows, open_photo
 from ..models.dino import MARKER, DinoSegmenter, eos_id, response_ids
 from ..models.heads.vocabulary import dense_loss
 
@@ -23,14 +22,22 @@ class Mixture:
         self.seed = seed
         self.sources, self.cycle = [], []
         self.paired_sources = set()
+        self.echo_sources = set()
         for i, src in enumerate(sources):
             kind = src["task"]
             if kind not in ("seg", "list", "qa") or src["count"] <= 0:
                 raise ValueError("Expected seg/list/qa and a positive count")
             data = SegmentationData(None if smoke else src["manifest"], size,
                                     src.get("mapping", "fixed"), seed)
-            if isinstance(data.rows, ShardedRows) and data.mapping != "rules":
-                raise ValueError("Use --mapping rules with VLM shard indexes")
+            if isinstance(data.rows, ShardedRows):
+                if data.rows.qa != (kind == "qa"):
+                    raise ValueError("Wrong task for this shard index")
+                if not data.rows.qa and data.mapping != "rules":
+                    raise ValueError("Use --mapping rules with VLM shard indexes")
+            if src.get("echo", False):
+                if data.mapping != "rules":
+                    raise ValueError("Echo requires rules")
+                self.echo_sources.add(i)
             if data.mapping not in ("fixed", "swap", "random", "rules"):
                 raise ValueError("Invalid mapping")
             if data.mapping == "rules" and kind != "seg":
@@ -46,7 +53,7 @@ class Mixture:
         # A single source needs only its row shuffle, never a second cycle shuffle.
         if source == -1 and len(self.sources) == 1 and self.paired_sources:
             return range(n)
-        if (source == -1 and len(self.paired_sources) == len(self.sources)
+        if (source == -1 and self.paired_sources
                 and all(count % 2 == 0 for _, _, count in self.sources)):
             # Keep both directions within the same optimizer update when mixing sources.
             pairs = list(range(0, n, 2))
@@ -72,13 +79,13 @@ class Mixture:
                 record = next(examples(dict(query=query, classes=classes), row, self.seed))[1]
             else:
                 record = data.rows[row]
-            return rgb, labels, *read_rule(record)
+            return rgb, labels, *read_rule(record, echo=src in self.echo_sources)
         if kind == "qa":
             if data.rows is None:
                 rgb = data.example(row)[0]
                 return rgb, None, "What color is the rectangle?", [], "Red."
             rec = data.rows[row]
-            with Image.open(data.root / rec["image"]) as image:
+            with open_photo(data.root, rec["image"]) as image:
                 rgb, _ = prepare_image(image, None, data.size, 0)
             if not rec["answer"].strip() or MARKER in rec["answer"]:
                 raise ValueError("QA targets must be nonempty and exclude the mask marker")

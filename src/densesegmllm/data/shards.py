@@ -15,14 +15,16 @@ class ShardedRows:
     def __init__(self, index):
         index = Path(index)
         meta = json.loads(index.read_text(encoding="utf-8"))
-        if meta["format"] != "dense-vlm-1" or not meta["paired"]:
-            raise ValueError("Expected paired dense-vlm-1 shards")
+        self.qa = meta["format"] == "dense-qa-1"
+        self.paired = meta["paired"]
+        if meta["format"] not in ("dense-vlm-1", "dense-qa-1") or self.qa == self.paired:
+            raise ValueError("Expected paired segmentation or unpaired QA shards")
         self.files, self.ends, self.offsets = [], [], {}
         n = 0
         for shard in meta["shards"]:
             path = index.parent / shard["file"]
             count = shard["count"]
-            if not path.is_file() or count <= 0 or count % 2:
+            if not path.is_file() or count <= 0 or (self.paired and count % 2):
                 raise ValueError(f"Missing or incomplete shard {path}")
             self.files.append(path)
             n += count
@@ -56,6 +58,8 @@ class ShardedRows:
             raise ValueError("Invalid VLM message pair")
         row["prompt"] = user["content"].removeprefix("<image>")
         row["answer"] = assistant["content"]
+        if self.qa:
+            row["query"] = row["prompt"]
         return row
 
 
@@ -64,12 +68,16 @@ def _photos(path):
     return zipfile.ZipFile(path)
 
 
-@contextmanager
-def open_example(root, row):
-    archive, sep, member = row["image"].partition("::")
+def open_photo(root, name):
+    archive, sep, member = name.partition("::")
     path = root / archive
     source = io.BytesIO(_photos(path).read(member)) if sep else path
-    with Image.open(source) as photo:
+    return Image.open(source)
+
+
+@contextmanager
+def open_example(root, row):
+    with open_photo(root, row["image"]) as photo:
         if isinstance(row["mask"], str):
             with Image.open(root / row["mask"]) as mask:
                 yield photo, mask
