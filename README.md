@@ -1,6 +1,49 @@
 # DenseSegMLLM
 
-面向二维分割的多模态模型研究仓库。当前实现第一阶段的冻结主干训练和数字交换诊断。B0 使用 Qwen3.5 原生视觉网格，B1 加入 DINOv3，B2 加入 MoGe-2 几何加权和参照物外观，B4 限制参照支路传递的信息并学习局部更新门控。四组均复用冻结的 LM Head，在全部词表上归一化并直接取最大值。
+面向二维分割的多模态模型研究仓库。当前主版本为 Qwen3.5-2B + DINOv3 ViT-B/16。三个 DINO 版本均冻结视觉塔和 LM Head，使用全部词表归一化与预测。早期 B0、B1、B2、B4 入口保留兼容。
+
+## DINO V1
+
+| `--variant` | 读取的 Qwen3.5 层（从 1 计数） | 分割模块 |
+| --- | --- | --- |
+| DINO-Base | 24 | 一次交叉注意力 |
+| DINO-S | 8、16、24 | 三层双向联合注意力，建议先跑 |
+| DINO-B | 4、8、12、16、20、24 | 六层双向联合注意力 |
+
+使用下方的安装命令安装依赖。模型目录为 `weights/Qwen3.5-2B` 和 `weights/dinov3-vitb16`，可用 `--weights` 替换。DINO 版本无需深度数据或 MoGe。以下命令从仓库根目录执行，输出目录需为空。
+
+```bash
+python -m densesegmllm.training.train --variant DINO-S --smoke --steps 2 --output outputs/dino-smoke
+python tools/data/prepare_refcoco.py data/raw data/pilot --images 32
+python -m densesegmllm.training.train --variant DINO-S --manifest data/pilot/train.jsonl --steps 10 --accum 1 --gradient-checkpointing --output outputs/dino-pilot
+```
+
+### 联合训练
+
+准备四个 JSONL 清单，图像和掩码路径相对于各自清单。以下是每个文件的一行示例。正式训练前按图像和场景排除验证、测试样本。
+
+- `data/manifests/ref_train.jsonl` 和 `reason_train.jsonl` 使用下方分割格式。
+- `data/manifests/stuff_train.jsonl` 形如 `{"image":"s.jpg","mask":"s.png","query":"Segment by code.","classes":["other","car","road"]}`。将掩码转换成对应的 0～9 连续索引。自主列类使用图中实际出现的前景类及固定顺序，类表只进回答。分组时应区分其他类与忽略区。
+- `data/manifests/qa_train.jsonl` 形如 `{"image":"v.jpg","query":"What color is the car?","answer":"Red."}`。当前每行处理一轮，训练普通回答和结束符。
+
+单卡默认每次更新累积 32 个样本。多卡时把 `--accum` 改为 32 除以进程数。每阶段用新目录，跨阶段用 `--init-from` 转移模型参数，同阶段中断用 `--resume` 恢复优化器和进度。另两个版本使用各自的输出和初始化目录。
+
+```bash
+python -m densesegmllm.training.train --variant DINO-S --recipe configs/train/dino_u1.toml --output outputs/s-u1 --gradient-checkpointing
+python -m densesegmllm.training.train --variant DINO-S --recipe configs/train/dino_u2.toml --init-from outputs/s-u1/step-001000 --output outputs/s-u2 --gradient-checkpointing
+python -m densesegmllm.training.train --variant DINO-S --recipe configs/train/dino_u3.toml --init-from outputs/s-u2/step-005000 --output outputs/s-u3 --gradient-checkpointing
+```
+
+`--recipe` 的各来源独立设定采样数和编号方式，`--mapping` 仅用于单清单训练。默认在语言层 1、2、3 输出的图像位置注入残差。`--injection input` 改为输入端注入，`--injection full` 改为第 4、8、12 层。训练中分割回答以原词表编码的 `<SEG>` 结尾。U1 由程序提供标记，U2、U3 对回答和标记进行文本监督。
+
+### 二值数字交换诊断
+
+第一条命令提供正确触发标记，第二条命令让模型自由生成并报告触发率。未触发的样本按预测失败计入。只有指定的两位数字参与计分，预测时所有词表位置都能获胜。
+
+```bash
+python -m densesegmllm.evaluation.swap outputs/s-u3/step-000500 --manifest data/manifests/ref_dev.jsonl --digits 7 3
+python -m densesegmllm.evaluation.swap outputs/s-u3/step-000500 --manifest data/manifests/ref_dev.jsonl --digits 7 3 --generate
+```
 
 ## 本地验证
 
@@ -49,7 +92,7 @@ python -m densesegmllm.evaluation.swap outputs/pilot-b4/step-000010 --manifest d
 - `--gradient-checkpointing` 对语言层重计算。全词表损失另按 `--chunk 64` 个空间位置分块重计算。显存紧张时可降至 16，词表大小不变。
 - 在 CUDA 设备上运行 `python tools/diagnostics/bench_vocab.py --chunks 64 16` 可单测 1,024 个位置、2,048 维、248,320 个词表位置的随机输出层。显存统计扣除了已分配的输入和权重，结果仅覆盖输出层及损失的前向与反向。
 - `train.jsonl` 记录损失、合法符号率、网格准确率、梯度范数、耗时和峰值显存。每 `--save-every` 步及末步保存可训练层、优化器和随机状态。保持模型权重、清单、训练参数和进程数不变，原命令加 `--resume outputs/<运行名>/step-000500` 恢复中断的训练。
-- 当前范围为分割对齐阶段。尚未实现问答混训、LoRA 后续阶段及正式 Benchmark 评测。
+- B0 至 B4 只支持分割训练。DINO V1 支持单轮 QA、LoRA、分割触发和密集输出，尚未实现正式 Benchmark 全套评测。
 
 ## 代码放在哪里
 

@@ -1,0 +1,118 @@
+"""DINO V1 data mixtures and text supervision. Supports one image per microbatch."""
+from functools import lru_cache
+import json
+from pathlib import Path
+import random
+
+from PIL import Image
+from safetensors.torch import load_model
+import torch
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from ..data.segmentation import SegmentationData, prepare_image
+from ..models.dino import MARKER, DinoSegmenter, eos_id, response_ids
+from ..models.heads.vocabulary import dense_loss
+
+
+class Mixture:
+    """An exact, shuffled task schedule. Shard its global positions, including on resume."""
+    def __init__(self, sources, size, seed, smoke=False):
+        self.seed = seed
+        self.sources, self.cycle = [], []
+        for i, src in enumerate(sources):
+            kind = src["task"]
+            if kind not in ("seg", "list", "qa") or src["count"] <= 0:
+                raise ValueError("Expected seg/list/qa and a positive count")
+            data = SegmentationData(None if smoke else src["manifest"], size,
+                                    src.get("mapping", "fixed"), seed)
+            if data.mapping not in ("fixed", "swap", "random"):
+                raise ValueError("Invalid mapping")
+            self.sources.append((kind, data, src["count"]))
+            self.cycle.extend((i, j) for j in range(src["count"]))
+
+    @lru_cache(maxsize=8)
+    def order(self, source, epoch):
+        n = len(self.cycle) if source == -1 else len(self.sources[source][1])
+        indices = list(range(n))
+        random.Random(f"{self.seed}/{source}/{epoch}").shuffle(indices)
+        return indices
+
+    def __getitem__(self, offset):
+        repeat, pos = divmod(offset, len(self.cycle))
+        src, j = self.cycle[self.order(-1, repeat)[pos]]
+        kind, data, count = self.sources[src]
+        epoch, i = divmod(repeat * count + j, len(data))
+        row = self.order(src, epoch)[i]
+        if kind == "qa":
+            if data.rows is None:
+                rgb = data.example(row)[0]
+                return rgb, None, "What color is the rectangle?", [], "Red."
+            rec = data.rows[row]
+            with Image.open(data.root / rec["image"]) as image:
+                rgb, _ = prepare_image(image, None, data.size, 0)
+            if not rec["answer"].strip() or MARKER in rec["answer"]:
+                raise ValueError("QA targets must be nonempty and exclude the mask marker")
+            return rgb, None, rec["query"], [], rec["answer"]
+        if kind == "list":
+            rgb, labels, _, classes = data.example(row)
+            if (labels.sum(0)[1:] == 0).any():
+                raise ValueError("Auto-list requires present foreground classes only")
+            symbols = list(range(len(classes)))
+            answer = "\n".join(f"{name} = {i}" for i, name in enumerate(classes))
+            return rgb, labels, "List and segment the visible classes.", symbols, answer + "\n"
+        rgb, labels, query, symbols = data[epoch * len(data) + row]
+        return rgb, labels, query, symbols, ""
+
+
+def build_model(towers, args):
+    return DinoSegmenter(towers, args.variant, args.width, args.lora_rank, args.injection)
+
+
+def initialize(model, folder, args):
+    """Transfer adapters across stages, allowing new LoRA parameters only."""
+    prev = json.loads((folder / "run.json").read_text(encoding="utf-8"))["config"]
+    for k in ("variant", "width", "size", "injection", "smoke", "smoke_vocab", "weights"):
+        if prev[k] != (str(args.weights) if k == "weights" else getattr(args, k)):
+            raise ValueError(f"Incompatible initialization: {k}")
+    if args.smoke and prev["seed"] != args.seed:
+        raise ValueError("Smoke backbones depend on the random seed")
+    missing, unexpected = load_model(model, str(folder / "model.safetensors"), strict=False)
+    if unexpected or any(not k.startswith("lora.") for k in missing) or (missing and prev["lora_rank"]):
+        raise ValueError(f"Invalid transfer keys: {missing}, {unexpected}")
+
+
+def _text_ce(h, table, y):
+    logits = F.linear(h.to(table.dtype), table)
+    return F.cross_entropy(logits.float(), y, reduction="sum")
+
+
+def supervised_step(net, towers, sample, chunk, text_weight):
+    rgb, labels, prompt, symbols, answer = sample
+    prefix, codes = towers.encode(prompt, symbols)
+    is_seg = labels is not None
+    # Encode the marker separately so its IDs have an unambiguous suffix even
+    # when the tokenizer would merge the newline and the next punctuation.
+    end = response_ids(towers, MARKER) if is_seg else [eos_id(towers)]
+    target = prefix.new_tensor(response_ids(towers, answer) + end)
+    ids = torch.cat((prefix, target[None]), dim=1)
+    features, hidden = net(towers, towers.extract(rgb), ids, segment=is_seg)
+    table = towers.qwen.lm_head.weight
+    text_ce = hidden.new_zeros((), dtype=torch.float32)
+    if text_weight:
+        # Assistant next-token loss only. The final position has no next target.
+        h = hidden[0, prefix.size(1) - 1:-1]
+        pieces = [checkpoint(_text_ce, x, table, y, use_reentrant=False, preserve_rng_state=False)
+                  for x, y in zip(h.split(chunk), target.split(chunk))]
+        text_ce = torch.stack(pieces).sum() / len(target)
+    stats = torch.zeros(5, device=ids.device)
+    if not is_seg:
+        return text_weight * text_ce, stats
+    labels = labels[None].to(ids.device)
+    loss, pred = dense_loss(features, table, codes, labels, chunk)
+    matches = pred[..., None] == codes[:, None]
+    mass = labels.sum(-1)
+    stats[:3] = torch.stack(((matches.any(-1) * mass).sum(), (labels * matches).sum(), mass.sum()))
+    stats[3] = loss.detach()
+    stats[4] = 1
+    return loss + text_weight * text_ce, stats

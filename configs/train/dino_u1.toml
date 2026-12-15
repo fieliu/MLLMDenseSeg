@@ -1,0 +1,20 @@
+[train]
+steps = 1000
+accum = 32
+lr = 0.0002
+warmup = 0.05
+text_weight = 0.0
+lora_rank = 0
+lora_lr = 0.00005
+
+[[source]]
+task = "seg"
+manifest = "data/manifests/ref_train.jsonl"
+count = 24000
+mapping = "fixed"
+
+[[source]]
+task = "seg"
+manifest = "data/manifests/stuff_train.jsonl"
+count = 8000
+mapping = "fixed"

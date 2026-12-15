@@ -1,29 +1,39 @@
-"""Stage-one dense vocabulary alignment, one image per microbatch."""
+"""Dense vocabulary alignment and DINO V1 joint training, one image per microbatch."""
 import argparse
 import json
 import math
 from pathlib import Path
 import random
 import time
+import tomllib
 
 import torch
 from accelerate import Accelerator
-from accelerate.utils import set_seed
+from accelerate.utils import DistributedDataParallelKwargs, set_seed
 
 from ..data.segmentation import SegmentationData
 from ..models.backbones.qwen import FrozenTowers
 from ..models.heads.vocabulary import dense_loss
 from ..models.segmenter import Segmenter
+from ..models.dino import VARIANTS
+from .dino import Mixture, build_model, initialize, supervised_step
 
 
 def options():
     p = argparse.ArgumentParser(description=__doc__)
-    data = p.add_mutually_exclusive_group(required=True)
+    p.add_argument("--recipe", type=Path, help="DINO training TOML, paths relative to working directory")
+    data = p.add_mutually_exclusive_group()
     data.add_argument("--manifest", type=Path)
     data.add_argument("--smoke", action="store_true", help="Random tiny models and synthetic data")
     p.add_argument("--smoke-vocab", type=int, default=248320)
-    p.add_argument("--variant", choices=("B0", "B1", "B2", "B4"), required=True)
-    p.add_argument("--mapping", choices=("fixed", "random"), default="fixed")
+    p.add_argument("--variant", choices=("B0", "B1", "B2", "B4", *VARIANTS), required=True)
+    p.add_argument("--mapping", choices=("fixed", "swap", "random"), default="fixed")
+    p.add_argument("--injection", choices=("early", "input", "full"), default="early")
+    p.add_argument("--init-from", type=Path)
+    p.add_argument("--text-weight", type=float, default=1.)
+    p.add_argument("--lora-rank", type=int, default=0)
+    p.add_argument("--lora-lr", type=float, default=5e-5)
+    p.add_argument("--warmup", type=float, default=.05)
     p.add_argument("--weights", type=Path, default=Path("weights"))
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--resume", type=Path)
@@ -38,7 +48,26 @@ def options():
     p.add_argument("--attention", choices=("sdpa", "flash_attention_2"), default="sdpa")
     p.add_argument("--precision", choices=("bf16", "no"), default="bf16")
     p.add_argument("--gradient-checkpointing", action="store_true")
+    recipe = p.parse_args().recipe
+    if recipe:
+        with recipe.open("rb") as f:
+            spec = tomllib.load(f)
+        train = spec["train"]
+        if set(train) - {"lr", "steps", "accum", "text_weight", "lora_rank", "lora_lr", "warmup"}:
+            p.error("Unsupported training option in recipe")
+        p.set_defaults(**train)
     args = p.parse_args()
+    args.sources = spec["source"] if recipe else None
+    if not (args.smoke or args.manifest or args.sources) or (args.manifest and recipe):
+        p.error("Choose --manifest, --recipe or --smoke. Recipes support --smoke.")
+    if (recipe or args.lora_rank or args.init_from) and args.variant not in VARIANTS:
+        p.error("Recipes, LoRA and stage transfers are for DINO V1")
+    if args.lora_rank < 0 or args.lora_lr <= 0 or args.text_weight < 0 or not 0 < args.warmup < 1:
+        p.error("Invalid LoRA, warmup or text loss setting")
+    if args.sources and not args.text_weight and any(s["task"] != "seg" for s in args.sources):
+        p.error("QA and auto-list tasks require text supervision")
+    if args.sources and sum(src["count"] for src in args.sources) < 1:
+        p.error("Empty data mixture")
     for key, tiny, real in [("size", 64, 512), ("width", 32, 512),
                             ("steps", 2, 1000), ("accum", 1, 32)]:
         if getattr(args, key) is None:
@@ -49,6 +78,8 @@ def options():
         p.error("Training parameters must be positive")
     if args.smoke_vocab < 256:
         p.error("Smoke vocabulary must contain at least 256 tokens")
+    if args.variant in VARIANTS and args.width % 8:
+        p.error("DINO width must be divisible by 8")
     return args
 
 
@@ -65,19 +96,45 @@ def samples(dataset, seed, start, rank, world):
             pos += world
 
 
+def legacy_step(net, towers, sample, chunk):
+    rgb, labels, prompt, symbols = sample
+    ids, codes = towers.encode(prompt, symbols)
+    visual = towers.extract(rgb)
+    labels = labels[None].to(ids.device)
+    features = net(towers, visual, ids)
+    loss, raw = dense_loss(features, towers.qwen.lm_head.weight, codes, labels, chunk)
+    matches = raw[..., None] == codes[:, None]
+    valid = labels.sum(-1)
+    return loss, torch.stack(((matches.any(-1) * valid).sum(), (labels * matches).sum(),
+                              valid.sum(), loss.detach(), loss.new_ones(())))
+
+
 def main():
     args = options()
-    acc = Accelerator(mixed_precision=args.precision, gradient_accumulation_steps=args.accum)
+    v1 = args.variant in VARIANTS
+    has_qa = any(s["task"] == "qa" for s in args.sources or [])
+    acc = Accelerator(mixed_precision=args.precision, gradient_accumulation_steps=args.accum,
+                      kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=has_qa)])
     device = acc.device
     if args.attention == "flash_attention_2" and (device.type != "cuda" or args.precision != "bf16"):
         raise ValueError("This FlashAttention-2 path requires CUDA and bf16")
     set_seed(args.seed)
     dtype = torch.bfloat16 if device.type == "cuda" and args.precision == "bf16" else torch.float32
-    dataset = SegmentationData(args.manifest, args.size, args.mapping, args.seed)
+    if v1:
+        sources = args.sources or [dict(manifest=args.manifest, task="seg", mapping=args.mapping,
+                                        count=1)]
+        dataset = Mixture(sources, args.size, args.seed, args.smoke)
+    else:
+        dataset = SegmentationData(args.manifest, args.size, args.mapping, args.seed)
     config = json.loads(json.dumps(vars(args), default=str))
     config["world_size"] = acc.num_processes
-    for key in ("resume", "output", "save_every"):
+    for key in ("resume", "output", "save_every", "init_from", "recipe"):
         config.pop(key)
+    if not v1:
+        for key in ("sources", "text_weight", "lora_rank", "lora_lr", "injection"):
+            config.pop(key)
+        if args.warmup == .05:
+            config.pop("warmup")
     start = 0
     if args.resume:
         state = json.loads((args.resume / "run.json").read_text(encoding="utf-8"))
@@ -91,18 +148,31 @@ def main():
     acc.wait_for_everyone()
     args.output.mkdir(exist_ok=True, parents=True)
     towers = FrozenTowers(args, device, dtype)
-    net = Segmenter(towers, args.variant, args.width)
-    optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=.01,
+    net = build_model(towers, args) if v1 else Segmenter(towers, args.variant, args.width)
+    if args.init_from and not args.resume:
+        initialize(net, args.init_from, args)
+    if v1:
+        acc.print(f"inject={net.inject_layers} read={net.read_layers} "
+                  f"trainable={sum(p.numel() for p in net.parameters()):,}")
+    groups = [dict(params=[p for n, p in net.named_parameters() if not n.startswith("lora.")],
+                   peak_lr=args.lr)]
+    if args.lora_rank:
+        groups.append(dict(params=list(net.lora.parameters()), peak_lr=args.lora_lr))
+    optimizer = torch.optim.AdamW(groups, lr=args.lr, weight_decay=.01,
                                   fused=device.type == "cuda")
     net, optimizer = acc.prepare(net, optimizer)
     if args.resume:
         acc.load_state(str(args.resume))
-    batches = samples(dataset, args.seed, start * args.accum, acc.process_index, acc.num_processes)
+    if v1:
+        batches = (dataset[i * acc.num_processes + acc.process_index]
+                   for i in range(start * args.accum, args.steps * args.accum))
+    else:
+        batches = samples(dataset, args.seed, start * args.accum, acc.process_index, acc.num_processes)
     table = towers.qwen.lm_head.weight
     acc.print(f"{args.variant} smoke={args.smoke} vocab={table.size(0)} device={device} "
               f"attention={args.attention} precision={args.precision} "
               f"effective_batch={args.accum * acc.num_processes}")
-    warmup = max(1, round(.05 * args.steps))
+    warmup = max(1, round(args.warmup * args.steps))
     for step in range(start + 1, args.steps + 1):
         tick = time.perf_counter()
         if device.type == "cuda":
@@ -110,17 +180,16 @@ def main():
         factor = (step / warmup if step <= warmup else
                   .5 + .5 * math.cos(math.pi * (step - warmup) / (args.steps - warmup + 1)))
         for group in optimizer.param_groups:
-            group["lr"] = args.lr * factor
-        totals = torch.zeros(4, device=device)
+            group["lr"] = group.get("peak_lr", args.lr) * factor
+        totals = torch.zeros(6, device=device)
         for _ in range(args.accum):
-            rgb, labels, prompt, symbols = next(batches)
-            ids, codes = towers.encode(prompt, symbols)
-            visual = towers.extract(rgb)
-            labels = labels[None].to(device)
+            sample = next(batches)
             with acc.accumulate(net):
                 with acc.autocast():
-                    features = net(towers, visual, ids)
-                    loss, raw = dense_loss(features, table, codes, labels, args.chunk)
+                    if v1:
+                        loss, stats = supervised_step(net, towers, sample, args.chunk, args.text_weight)
+                    else:
+                        loss, stats = legacy_step(net, towers, sample, args.chunk)
                 acc.backward(loss)
                 if acc.sync_gradients:
                     norm = acc.clip_grad_norm_(net.parameters(), 1.)
@@ -128,15 +197,17 @@ def main():
                         raise FloatingPointError(f"Non-finite gradient at step {step}")
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
-            matches = raw[..., None] == codes[:, None]
-            valid = labels.sum(-1)
-            totals += torch.stack((loss.detach(), (matches.any(-1) * valid).sum(),
-                                   (labels * matches).sum(), valid.sum()))
-        loss_sum, legal, correct, count = acc.reduce(totals, reduction="sum").tolist()
-        report = dict(step=step, loss=loss_sum / (args.accum * acc.num_processes),
-                      legal_rate=legal/count, grid_accuracy=correct/count,
+            totals[0] += loss.detach()
+            totals[1:] += stats
+        loss_sum, legal, correct, count, dense, n_seg = acc.reduce(totals, reduction="sum").tolist()
+        batch = args.accum * acc.num_processes
+        report = dict(step=step, loss=loss_sum / batch, segmentation_samples=int(n_seg),
+                      dense_loss=dense/n_seg if n_seg else None, weighted_text_loss=(loss_sum-dense)/batch,
+                      legal_rate=legal/count if count else None, grid_accuracy=correct/count if count else None,
                       grad_norm=norm.item(), lr=optimizer.param_groups[0]["lr"],
                       seconds=time.perf_counter() - tick)
+        if args.lora_rank:
+            report["lora_lr"] = optimizer.param_groups[1]["lr"]
         if device.type == "cuda":
             report["peak_MiB"] = torch.cuda.max_memory_allocated(device) / 2**20
         if acc.is_main_process:

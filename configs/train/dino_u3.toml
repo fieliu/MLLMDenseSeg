@@ -1,0 +1,42 @@
+[train]
+steps = 500
+accum = 32
+lr = 0.00003
+warmup = 0.03
+text_weight = 1.0
+lora_rank = 8
+lora_lr = 0.00001
+
+[[source]]
+task = "seg"
+manifest = "data/manifests/ref_train.jsonl"
+count = 3600
+mapping = "fixed"
+
+[[source]]
+task = "seg"
+manifest = "data/manifests/ref_train.jsonl"
+count = 3600
+mapping = "random"
+
+[[source]]
+task = "seg"
+manifest = "data/manifests/stuff_train.jsonl"
+count = 3000
+mapping = "random"
+
+[[source]]
+task = "list"
+manifest = "data/manifests/stuff_train.jsonl"
+count = 1000
+
+[[source]]
+task = "seg"
+manifest = "data/manifests/reason_train.jsonl"
+count = 2400
+mapping = "fixed"
+
+[[source]]
+task = "qa"
+manifest = "data/manifests/qa_train.jsonl"
+count = 2400

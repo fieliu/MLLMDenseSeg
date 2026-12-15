@@ -10,7 +10,7 @@ from PIL import Image
 
 
 def prepare_image(image, mask, size, n_classes):
-    if image.size != mask.size or mask.mode not in ("P", "L", "I", "I;16"):
+    if mask is not None and (image.size != mask.size or mask.mode not in ("P", "L", "I", "I;16")):
         raise ValueError("Expected same-sized image and single-channel class-index mask")
     w, h = image.size
     scale = size / max(w, h)
@@ -18,6 +18,9 @@ def prepare_image(image, mask, size, n_classes):
     left, top = (size - shape[0]) // 2, (size - shape[1]) // 2
     rgb = Image.new("RGB", (size, size), (128, 128, 128))
     rgb.paste(image.convert("RGB").resize(shape, Image.Resampling.BICUBIC), (left, top))
+    pixels = torch.from_numpy(np.array(rgb)).permute(2, 0, 1).float() / 255
+    if mask is None:
+        return pixels, None
     y = torch.full((size, size), 255, dtype=torch.long)
     values = np.array(mask.resize(shape, Image.Resampling.NEAREST), dtype=np.int64)
     y[top:top + shape[1], left:left + shape[0]] = torch.from_numpy(values)
@@ -25,7 +28,7 @@ def prepare_image(image, mask, size, n_classes):
         raise ValueError("Mask labels must be class indices or 255 (ignore), with some valid pixels")
     target = (y[..., None] == torch.arange(n_classes)).float()
     target = F.avg_pool2d(target.permute(2, 0, 1), 16, 16).flatten(1).T
-    return torch.from_numpy(np.array(rgb)).permute(2, 0, 1).float() / 255, target
+    return pixels, target
 
 
 class SegmentationData(torch.utils.data.Dataset):
@@ -67,7 +70,10 @@ class SegmentationData(torch.utils.data.Dataset):
         rng = random.Random(f"{self.seed}/{epoch}/{i}")
         symbols = list(range(len(classes)))
         order = list(symbols)
-        if self.mapping == "random":
+        if self.mapping == "swap":
+            rng.shuffle(symbols)
+            rng.shuffle(order)
+        elif self.mapping == "random":
             symbols = rng.sample(range(10), len(classes))
             rng.shuffle(order)
         prompt = format_prompt(query, classes, symbols, order)

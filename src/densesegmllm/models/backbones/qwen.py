@@ -9,12 +9,14 @@ from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLIm
 from ..geometry.spatial import point_stats
 
 
-def tiny_qwen(attention, vocab):
+def tiny_qwen(attention, vocab, *, dino_v1=False):
+    kinds = (["linear_attention"] * 3 + ["full_attention"]) * 6 if dino_v1 else [
+        "linear_attention", "full_attention"]
     config = Qwen3_5Config(
         image_token_id=1, vision_start_token_id=2, vision_end_token_id=3, video_token_id=4,
         tie_word_embeddings=True,
-        text_config=dict(hidden_size=64, intermediate_size=128, num_hidden_layers=2,
-                         layer_types=["linear_attention", "full_attention"],
+        text_config=dict(hidden_size=64, intermediate_size=128, num_hidden_layers=len(kinds),
+                         layer_types=kinds,
                          num_attention_heads=4, num_key_value_heads=2, head_dim=16,
                          linear_key_head_dim=16, linear_value_head_dim=16,
                          linear_num_key_heads=2, linear_num_value_heads=2,
@@ -35,7 +37,8 @@ class FrozenTowers:
         self.grid = torch.tensor([[1, self.grid_size, self.grid_size]], device=device)
         self.dino = self.moge = self.tokenizer = None
         if args.smoke:
-            self.qwen = tiny_qwen(args.attention, args.smoke_vocab)
+            self.qwen = tiny_qwen(args.attention, args.smoke_vocab,
+                                  dino_v1=args.variant.startswith("DINO-"))
             self.processor = Qwen2VLImageProcessorPil(patch_size=16)
         else:
             path = Path(args.weights) / "Qwen3.5-2B"
@@ -112,7 +115,7 @@ class FrozenTowers:
             stats = point_stats(xyz[None], valid[None], s)
         return features.float(), vis.pooler_output, stats
 
-    def language(self, ids, merged):
+    def language_inputs(self, ids, merged):
         q = self.qwen
         image = ids == q.config.image_token_id
         x = q.get_input_embeddings()(ids).clone()
@@ -121,8 +124,12 @@ class FrozenTowers:
         pos = q.model.compute_3d_position_ids(
             input_ids=ids, inputs_embeds=x, image_grid_thw=self.grid,
             attention_mask=mask, mm_token_type_ids=image.long())
-        h = q.model.language_model(inputs_embeds=x, position_ids=pos, attention_mask=mask,
-                                   use_cache=False).last_hidden_state
+        return x, pos, mask, image
+
+    def language(self, ids, merged):
+        x, pos, mask, image = self.language_inputs(ids, merged)
+        h = self.qwen.model.language_model(inputs_embeds=x, position_ids=pos,
+                                           attention_mask=mask, use_cache=False).last_hidden_state
         end = image.long().argmax(1) + self.grid_size ** 2 // 4 + 1
         valid = torch.arange(ids.size(1), device=self.device)[None] >= end[:, None]
         return h.float(), valid
