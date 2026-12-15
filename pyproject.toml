@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "densesegmllm"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.9",
+    "transformers==5.4.0",
+    "accelerate>=1.10,<2",
+    "numpy>=1.26",
+    "Pillow>=10",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+refcoco = ["pycocotools>=2.0.7"]
+
+[project.scripts]
+denseseg-train = "densesegmllm.training.train:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
