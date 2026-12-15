@@ -1,5 +1,6 @@
 """Dense vocabulary alignment and DINO V1 joint training, one image per microbatch."""
 import argparse
+from contextlib import nullcontext
 import json
 import math
 from pathlib import Path
@@ -9,7 +10,7 @@ import tomllib
 
 import torch
 from accelerate import Accelerator
-from accelerate.utils import DistributedDataParallelKwargs, set_seed
+from accelerate.utils import DistributedType, set_seed
 
 from ..data.segmentation import SegmentationData
 from ..models.backbones.qwen import FrozenTowers
@@ -17,6 +18,7 @@ from ..models.heads.vocabulary import dense_loss
 from ..models.segmenter import Segmenter
 from ..models.dino import VARIANTS
 from .dino import Mixture, build_model, initialize, supervised_step
+from .distributed import accumulation, clip_shards, load_shards, save_shards, shard_segmenter
 
 
 def options():
@@ -40,6 +42,8 @@ def options():
     p.add_argument("--steps", type=int)
     p.add_argument("--save-every", type=int, default=500)
     p.add_argument("--accum", type=int)
+    p.add_argument("--global-batch", type=int)
+    p.add_argument("--fsdp2", action="store_true", help="Shard DINO trainable parameters using torchrun")
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--width", type=int)
     p.add_argument("--size", type=int)
@@ -57,14 +61,14 @@ def options():
         with recipe.open("rb") as f:
             spec = tomllib.load(f)
         train = spec["train"]
-        if set(train) - {"lr", "steps", "accum", "text_weight", "lora_rank", "lora_lr", "warmup"}:
+        if set(train) - {"lr", "steps", "accum", "global_batch", "text_weight", "lora_rank", "lora_lr", "warmup"}:
             p.error("Unsupported training option in recipe")
         p.set_defaults(**train)
     args = p.parse_args()
     args.sources = spec["source"] if recipe else None
     if not (args.smoke or args.manifest or args.sources) or (args.manifest and recipe):
         p.error("Choose --manifest, --recipe or --smoke. Recipes support --smoke.")
-    if (recipe or args.lora_rank or args.init_from or args.mapping == "rules") and args.variant not in VARIANTS:
+    if (args.fsdp2 or recipe or args.lora_rank or args.init_from or args.mapping == "rules") and args.variant not in VARIANTS:
         p.error("Recipes, LoRA and stage transfers are for DINO V1")
     if args.lora_rank < 0 or args.lora_lr <= 0 or args.text_weight < 0 or not 0 < args.warmup < 1:
         p.error("Invalid LoRA, warmup or text loss setting")
@@ -72,13 +76,14 @@ def options():
         p.error("QA and auto-list tasks require text supervision")
     if args.sources and sum(src["count"] for src in args.sources) < 1:
         p.error("Empty data mixture")
-    for key, tiny, real in [("size", 64, 512), ("width", 32, 512),
-                            ("steps", 2, 1000), ("accum", 1, 32)]:
+    if args.global_batch is None and args.accum is None:
+        args.accum = 1 if args.smoke else 32
+    for key, tiny, real in [("size", 64, 512), ("width", 32, 512), ("steps", 2, 1000)]:
         if getattr(args, key) is None:
             setattr(args, key, tiny if args.smoke else real)
     if args.size < 64 or args.size % 32 or args.width % 4:
         p.error("size must be >=64 and divisible by 32, width divisible by 4")
-    if min(args.max_seq_len, args.chunk, args.accum, args.steps, args.width, args.save_every, args.lr) <= 0:
+    if min(args.max_seq_len, args.chunk, args.steps, args.width, args.save_every, args.lr) <= 0:
         p.error("Training parameters must be positive")
     if args.smoke_vocab < 256:
         p.error("Smoke vocabulary must contain at least 256 tokens")
@@ -117,8 +122,11 @@ def main():
     args = options()
     v1 = args.variant in VARIANTS
     has_qa = any(s["task"] == "qa" for s in args.sources or [])
-    acc = Accelerator(mixed_precision=args.precision, gradient_accumulation_steps=args.accum,
-                      kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=has_qa)])
+    acc = Accelerator(mixed_precision=args.precision)
+    if acc.distributed_type not in (DistributedType.NO, DistributedType.MULTI_GPU, DistributedType.MULTI_CPU):
+        raise ValueError("Use torchrun with DDP or --fsdp2, without external sharding plugins")
+    args.accum = accumulation(args.global_batch, args.accum, acc.num_processes)
+    acc.gradient_accumulation_steps = args.accum
     device = acc.device
     if args.attention == "flash_attention_2" and (device.type != "cuda" or args.precision != "bf16"):
         raise ValueError("This FlashAttention-2 path requires CUDA and bf16")
@@ -134,6 +142,9 @@ def main():
     config["world_size"] = acc.num_processes
     for key in ("resume", "output", "save_every", "init_from", "recipe"):
         config.pop(key)
+    if not args.fsdp2:
+        config.pop("fsdp2")
+    config.pop("global_batch")
     if not v1:
         for key in ("sources", "text_weight", "lora_rank", "lora_lr", "injection", "max_seq_len"):
             config.pop(key)
@@ -159,16 +170,22 @@ def main():
     if args.init_from and not args.resume:
         initialize(net, args.init_from, args)
     if v1:
+        net.sync_qa = has_qa and (args.fsdp2 or acc.num_processes > 1)
         acc.print(f"injection={args.injection} inject_layers={net.inject_layers} read={net.read_layers} "
                   f"trainable={sum(p.numel() for p in net.parameters()):,}")
+    if args.fsdp2:
+        net = shard_segmenter(net, device, acc.num_processes)
     groups = [dict(params=[p for n, p in net.named_parameters() if not n.startswith("lora.")],
                    peak_lr=args.lr)]
     if args.lora_rank:
         groups.append(dict(params=list(net.lora.parameters()), peak_lr=args.lora_lr))
     optimizer = torch.optim.AdamW(groups, lr=args.lr, weight_decay=.01,
-                                  fused=device.type == "cuda")
-    net, optimizer = acc.prepare(net, optimizer)
+                                  fused=device.type == "cuda" and not args.fsdp2)
+    if not args.fsdp2:
+        net, optimizer = acc.prepare(net, optimizer)
     if args.resume:
+        if args.fsdp2:
+            load_shards(net, optimizer, args.resume)
         acc.load_state(str(args.resume))
     if v1:
         batches = (dataset[i * acc.num_processes + acc.process_index]
@@ -178,6 +195,7 @@ def main():
     table = towers.qwen.lm_head.weight
     acc.print(f"{args.variant} smoke={args.smoke} vocab={table.size(0)} device={device} "
               f"attention={args.attention} precision={args.precision} "
+              f"fsdp2={args.fsdp2} world={acc.num_processes} accum={args.accum} "
               f"effective_batch={args.accum * acc.num_processes}")
     warmup = max(1, round(args.warmup * args.steps))
     for step in range(start + 1, args.steps + 1):
@@ -189,9 +207,13 @@ def main():
         for group in optimizer.param_groups:
             group["lr"] = group.get("peak_lr", args.lr) * factor
         totals = torch.zeros(6, device=device)
-        for _ in range(args.accum):
+        for micro in range(args.accum):
             sample = next(batches)
-            with acc.accumulate(net):
+            last = micro + 1 == args.accum
+            if args.fsdp2:
+                net.set_requires_gradient_sync(last)
+                net.set_reshard_after_backward(last)
+            with nullcontext() if args.fsdp2 else acc.accumulate(net):
                 with acc.autocast():
                     if v1:
                         loss, stats = supervised_step(net, towers, sample, args.chunk, args.text_weight,
@@ -199,12 +221,12 @@ def main():
                     else:
                         loss, stats = legacy_step(net, towers, sample, args.chunk)
                 acc.backward(loss)
-                if acc.sync_gradients:
-                    norm = acc.clip_grad_norm_(net.parameters(), 1.)
+                if last:
+                    norm = clip_shards(net) if args.fsdp2 else acc.clip_grad_norm_(net.parameters(), 1.)
                     if not torch.isfinite(norm):
                         raise FloatingPointError(f"Non-finite gradient at step {step}")
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
             totals[0] += loss.detach()
             totals[1:] += stats
         loss_sum, legal, correct, count, dense, n_seg = acc.reduce(totals, reduction="sum").tolist()
@@ -226,6 +248,8 @@ def main():
         if step % args.save_every == 0 or step == args.steps:
             folder = args.output / f"step-{step:06d}"
             acc.save_state(str(folder))
+            if args.fsdp2:
+                save_shards(net, optimizer, folder)
             acc.wait_for_everyone()
             if acc.is_main_process:
                 (folder / "run.json").write_text(

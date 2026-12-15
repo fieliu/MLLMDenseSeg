@@ -1,7 +1,7 @@
-# Single GPU. 160,000 sample draws, including 15% first-turn LLaVA conversations.
+# Global budget across all ranks, including 15% first-turn LLaVA conversations.
 [train]
 steps = 5000
-accum = 32
+global_batch = 32
 lr = 0.0001
 warmup = 0.03
 text_weight = 1.0

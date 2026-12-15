@@ -99,6 +99,7 @@ class DinoSegmenter(nn.Module):
         if self.premerge != (towers.deferred_merger is not None):
             raise ValueError("Backbones and segmenter must use the same merger placement")
         self.q_dim = cfg.vision_config.hidden_size
+        self.sync_qa = False
         d_dim = towers.dino.config.hidden_size
         self.q_align = nn.Sequential(nn.LayerNorm(self.q_dim), nn.Linear(self.q_dim, width))
         if self.premerge:
@@ -184,6 +185,11 @@ class DinoSegmenter(nn.Module):
         """Teacher forcing. ids include the answer prefix up to and including <SEG>."""
         fine, merged, residuals = self.align(towers, visual)
         hidden, states, _ = self._language(towers, ids, merged, residuals)
+        if not segment and self.sync_qa:
+            # Other ranks may be segmenting. Participate in the same gradient
+            # reductions with zero contribution, without evaluating the expert.
+            zero = sum(p.reshape(-1)[0] * 0 for p in self.parameters())
+            hidden = hidden + zero.to(hidden.dtype)
         return (self.readout(fine, states) if segment else None), hidden
 
     @torch.no_grad()

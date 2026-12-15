@@ -110,8 +110,25 @@ Stuff 保留面积至少占全图 0.5% 的前九个类别，剩余有效像素�
 上面的检查只跑一次更新。建议先在纯分割实验中测量交换数字前后的前景 IoU 及双正确率，再考虑下方的 5,000 步实验。采样总数为 160,000，问答占 15%。小数据源可能重复采样。训练结束后需要独立检查生成映射表的正确性、分割效果及普通问答中的误触发率。
 
 ~~~bash
-python -m densesegmllm.training.train --recipe configs/train/sft_mixed.toml --chunk 64 --max-seq-len 1024 --linear-patches --output outputs/sft-mixed
+python scripts/train_sft.py --gpus 1 --mode train --output outputs/sft-mixed
 ~~~
+
+### 单机多卡混训
+
+在仓库根目录、已安装本项目及依赖的环境中启动。默认使用 DDP，`--strategy fsdp2` 启用 PyTorch 原生 `fully_shard`。两种模式都在每张卡保留冻结的 Qwen3.5、DINOv3 和 LM Head。FSDP2 只对融合模块、密集专家、投影和 LoRA 的参数、梯度及优化器状态分片。问答样本跳过密集专家计算，对该分支提供零梯度，以便和正在处理分割的其他进程同步。
+
+`sft_mixed.toml` 的全局批量固定为 32。每个进程一次读一张图，2、4、8 卡分别累积 16、8、4 次。所有进程按全局位置取样，混合比例按整个 5,000 步计算。不要额外传 `--accum`。旧配置里的 `accum` 仍表示每进程累积次数。
+
+~~~bash
+# 四卡示例。默认 check 模式使用正式配方的前 64 次采样，独立运行两步。
+python scripts/train_sft.py --gpus 4 --strategy ddp --output outputs/check-ddp4
+python scripts/train_sft.py --gpus 4 --strategy fsdp2 --output outputs/check-fsdp4
+# 正式运行和断点续训示例，选用同样的策略、GPU 数和训练配置。
+python scripts/train_sft.py --gpus 4 --strategy ddp --mode train --output outputs/sft4
+python scripts/train_sft.py --gpus 4 --strategy ddp --mode train --output outputs/sft4 --resume outputs/sft4/step-001250
+~~~
+
+加 `--dry-run` 只打印预算和启动命令。实际启动时检查 GPU 数量、模型配置、分片及每个来源首条样本，并检查 Stuff 额外图片路径。迁移到新实例时注意恢复 `weights`、`data` 下的外部链接及其目标文件。启动脚本每 1,250 步及末步保存，DINO-B 当前配置每份检查点约 412 MiB。FSDP2 保存时将训练权重和优化器状态汇总至主进程的 CPU 内存，导出的 `model.safetensors` 可用于现有评测。两步检查使用短学习率计划，正式训练请换新目录。
 
 ### 自定义联合训练清单
 

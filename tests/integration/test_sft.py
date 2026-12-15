@@ -112,5 +112,6 @@ def test_sft_sampling_budgets():
     for recipe in ["sft_check", "sft_mixed"]:
         config = tomllib.loads((folder / (recipe + ".toml")).read_text(encoding="utf-8"))
         train = config["train"]
-        assert train["accum"] * train["steps"] == sum(s["count"] for s in config["source"])
+        batch = train.get("global_batch", train.get("accum"))
+        assert batch * train["steps"] == sum(s["count"] for s in config["source"])
         assert all(s["count"] % 2 == 0 and "/dev_" not in s["manifest"] for s in config["source"])
