@@ -22,7 +22,10 @@ def command(args):
            f"--nproc-per-node={args.gpus}", "-m", "densesegmllm.training.train",
            "--recipe", str(RECIPE), "--chunk", str(args.chunk), "--linear-patches",
            "--micro-batch", str(args.micro_batch),
-           "--save-every", "1250", "--output", str(args.output)]
+           "--save-every", str(args.save_every), "--save-total-limit", str(args.save_total_limit),
+           "--output", str(args.output)]
+    if args.val_manifest:
+        cmd.extend(["--val-manifest", *map(str, args.val_manifest)])
     if args.strategy == "fsdp2":
         cmd.append("--fsdp2")
     if args.mode == "check":
@@ -41,11 +44,16 @@ def main():
     p.add_argument("--mode", choices=("check", "train"), default="check")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--resume", type=Path)
+    p.add_argument("--save-every", type=int, default=100)
+    p.add_argument("--save-total-limit", type=int, default=3)
+    p.add_argument("--val-manifest", type=Path, nargs="+")
     p.add_argument("--dry-run", action="store_true", help="Print the budget and command only")
     args = p.parse_args()
     recipe = tomllib.loads(RECIPE.read_text(encoding="utf-8"))
     train, sources = recipe["train"], recipe["source"]
     batch = train["global_batch"]
+    if args.save_every < 1 or args.save_total_limit < 0 or (args.val_manifest and args.save_total_limit == 1):
+        p.error("Use a positive save interval and allow at least two slots with validation, or 0 for unlimited")
     if min(args.gpus, args.micro_batch, args.chunk) < 1 or batch % (args.gpus * args.micro_batch):
         p.error(f"Use positive settings and ensure GPUs × micro-batch divides {batch}")
     if batch * train["steps"] != sum(s["count"] for s in sources):
@@ -89,7 +97,7 @@ def main():
     args.output.parent.mkdir(exist_ok=True, parents=True)
     free = shutil.disk_usage(args.output.parent).free / 2**30
     print(f"Free space {free:.2f} GiB", flush=True)
-    if free < (2.0 if args.mode == "train" else .5):
+    if free < .45 * (min(steps, args.save_total_limit + 1) if args.save_total_limit else steps // args.save_every + 2):
         print("Warning: insufficient space likely for scheduled checkpoints", file=sys.stderr)
     subprocess.run(cmd, check=True)
 

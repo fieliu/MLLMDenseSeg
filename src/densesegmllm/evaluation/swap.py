@@ -33,6 +33,14 @@ def evaluate(folder, manifest, digits, limit, generate=False, max_tokens=32, rul
     model = (build_model(towers, args) if v1 else Segmenter(towers, args.variant, args.width))
     model.to(device).eval()
     load_model(model, str(folder / "model.safetensors"))
+    return evaluate_loaded(model, towers, args, device, manifest, digits, limit, generate,
+                           max_tokens, rules)
+
+
+@torch.no_grad()
+def evaluate_loaded(model, towers, args, device, manifest, digits, limit, generate, max_tokens, rules):
+    bf16 = device.type == "cuda" and args.precision == "bf16"
+    v1 = args.variant in VARIANTS
     data = SegmentationData(manifest, args.size, "fixed", args.seed)
     if rules and (not v1 or not paired(data.rows)):
         raise ValueError("Use a paired rule manifest with a DINO V1 checkpoint")

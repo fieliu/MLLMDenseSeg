@@ -127,10 +127,23 @@ python scripts/train_sft.py --gpus 4 --micro-batch 4 --strategy ddp --output out
 python scripts/train_sft.py --gpus 4 --micro-batch 4 --strategy fsdp2 --output outputs/check-fsdp4
 # 正式运行和断点续训示例，选用同样的策略、GPU 数和训练配置。
 python scripts/train_sft.py --gpus 4 --micro-batch 4 --strategy ddp --mode train --output outputs/sft4
-python scripts/train_sft.py --gpus 4 --micro-batch 4 --strategy ddp --mode train --output outputs/sft4 --resume outputs/sft4/step-001250
+python scripts/train_sft.py --gpus 4 --micro-batch 4 --strategy ddp --mode train --output outputs/sft4 --resume outputs/sft4/step-001200
 ~~~
 
-加 `--dry-run` 只打印预算和启动命令。实际启动时检查 GPU 数量、模型配置、分片及每个来源首条样本，并检查 Stuff 额外图片路径。迁移到新实例时注意恢复 `weights`、`data` 下的外部链接及其目标文件。启动脚本每 1,250 步及末步保存，DINO-B 当前配置每份检查点约 412 MiB。FSDP2 保存时将训练权重和优化器状态汇总至主进程的 CPU 内存，导出的 `model.safetensors` 可用于现有评测。两步检查使用短学习率计划，正式训练请换新目录。
+加 `--dry-run` 只打印预算和启动命令。实际启动时检查 GPU 数量、模型配置、分片及每个来源首条样本，并检查 Stuff 额外图片路径。迁移到新实例时注意恢复 `weights`、`data` 下的外部链接及其目标文件。启动脚本默认每 100 步及末步保存，最多保留 3 份完整检查点。DINO-B 当前配置每份约 412 MiB。FSDP2 保存时将训练权重和优化器状态汇总至主进程的 CPU 内存，导出的 `model.safetensors` 可用于现有评测。两步检查使用短学习率计划，正式训练请换新目录。
+
+### 训练期间的换码验证
+
+第一条命令从 RefCOCO UNC 和 ReasonSeg 的 val 划分各取 16 张不同图片，生成 0/1 和 1/0 两种映射的配对清单。已生成时跳过此命令。以下单卡命令使用混训配置的 5,000 步计划，每次更新处理 32 条样本。
+
+~~~bash
+python -m tools.data.prepare_validation
+python scripts/train_sft.py --mode train --gpus 1 --micro-batch 4 --chunk 256 --save-every 100 --save-total-limit 3 --val-manifest data/val_swap/refcoco.jsonl data/val_swap/reasonseg.jsonl --output outputs/sft-l40-v1
+~~~
+
+指定验证清单后，第 1 步、每个保存间隔及末步让模型自由生成回答和掩码，结果写入 `validation.jsonl`。每个数据集取两种映射中较低的前景网格 IoU，再对数据集求平均来选最佳检查点。另记录两次均正确的前景像素比例、触发率及表格匹配率。这组小样本用于观察训练趋势，正式评测仍需完整验证集。
+
+`checkpoints.json` 记录 `best.folder`、`latest` 和保留步数。先写完新检查点再清理超额的旧检查点，最佳检查点占一个名额。保留 3 份时要预留第 4 份的临时空间。传 `--save-total-limit 0` 关闭数量限制。中断后沿用启动参数并加 `--resume outputs/sft-l40-v1/step-XXXXXX`，将目录名换成 `latest` 的实际值。
 
 ### 自定义联合训练清单
 

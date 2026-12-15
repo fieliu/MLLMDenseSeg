@@ -19,6 +19,7 @@ from ..models.segmenter import Segmenter
 from ..models.dino import VARIANTS
 from .dino import Mixture, build_model, initialize, supervised_batch
 from .distributed import accumulation, clip_shards, load_shards, save_shards, shard_segmenter
+from .checkpoints import commit_checkpoint, validate
 
 
 def options():
@@ -41,6 +42,8 @@ def options():
     p.add_argument("--resume", type=Path)
     p.add_argument("--steps", type=int)
     p.add_argument("--save-every", type=int, default=500)
+    p.add_argument("--save-total-limit", type=int, default=0, help="Keep best plus recent checkpoints; 0 keeps all")
+    p.add_argument("--val-manifest", type=Path, nargs="+", help="Held-out paired binary mapping JSONL files")
     p.add_argument("--accum", type=int)
     p.add_argument("--global-batch", type=int)
     p.add_argument("--micro-batch", type=int, default=1)
@@ -67,6 +70,14 @@ def options():
         p.set_defaults(**train)
     args = p.parse_args()
     args.sources = spec["source"] if recipe else None
+    if args.save_total_limit < 0 or (args.val_manifest and args.save_total_limit == 1):
+        p.error("Use a nonnegative limit and allow at least two slots with validation")
+    if args.val_manifest:
+        if args.smoke or args.variant not in VARIANTS or not all(f.is_file() for f in args.val_manifest):
+            p.error("Validation requires DINO V1, real weights and existing paired manifests")
+        training = [args.manifest] if args.manifest else [Path(s["manifest"]) for s in args.sources or []]
+        if {p.resolve() for p in args.val_manifest}.intersection(p.resolve() for p in training):
+            p.error("Training and validation manifests must be separate")
     if args.micro_batch != 1 and (args.variant not in VARIANTS or args.injection != "premerge"):
         p.error("Multi-image batches require DINO V1 with premerge injection")
     if not (args.smoke or args.manifest or args.sources) or (args.manifest and recipe):
@@ -143,8 +154,10 @@ def main():
         dataset = SegmentationData(args.manifest, args.size, args.mapping, args.seed)
     config = json.loads(json.dumps(vars(args), default=str))
     config["world_size"] = acc.num_processes
-    for key in ("resume", "output", "save_every", "init_from", "recipe"):
+    for key in ("resume", "output", "save_every", "save_total_limit", "init_from", "recipe"):
         config.pop(key)
+    if not args.val_manifest:
+        config.pop("val_manifest")
     if not args.fsdp2:
         config.pop("fsdp2")
     config.pop("global_batch")
@@ -164,6 +177,9 @@ def main():
         if state["config"] != config:
             raise ValueError("Resume requires the original data, model and schedule settings")
         start = state["step"]
+        index = args.output / "checkpoints.json"
+        if index.is_file() and (args.output / json.loads(index.read_bytes())["latest"]).resolve() != args.resume.resolve():
+            raise ValueError("Resume the latest checkpoint or use a new output directory")
     if start >= args.steps:
         raise ValueError("Schedule already complete")
     if not args.resume and args.output.exists() and any(args.output.iterdir()):
@@ -252,15 +268,20 @@ def main():
             print(line, flush=True)
             with (args.output / "train.jsonl").open("a", encoding="utf-8") as file:
                 file.write(line + "\n")
-        if step % args.save_every == 0 or step == args.steps:
+        if step % args.save_every == 0 or step == args.steps or (step == 1 and args.val_manifest):
+            result = validate(acc, net, towers, args, step) if args.val_manifest else None
             folder = args.output / f"step-{step:06d}"
+            if folder.exists() or folder.is_symlink():
+                raise FileExistsError(folder)
+            acc.wait_for_everyone()
             acc.save_state(str(folder))
             if args.fsdp2:
                 save_shards(net, optimizer, folder)
             acc.wait_for_everyone()
             if acc.is_main_process:
-                (folder / "run.json").write_text(
-                    json.dumps({"config": config, "step": step}, indent=2), encoding="utf-8")
+                commit_checkpoint(folder, config, step, result, args.save_total_limit)
+                acc.print(f"Saved {folder}", flush=True)
+            acc.wait_for_everyone()
     acc.end_training()
 
 

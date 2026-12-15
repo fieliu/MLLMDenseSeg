@@ -27,11 +27,14 @@ def test_reject_bad_budget():
 
 def test_launcher_uses_same_recipe_for_check_and_full_run():
     args = Namespace(gpus=4, strategy="fsdp2", mode="check", output=Path("trial"), resume=None,
-                     micro_batch=4, chunk=128)
+                     micro_batch=4, chunk=128, save_every=100, save_total_limit=3,
+                     val_manifest=[Path("ref.jsonl"), Path("reason.jsonl")])
     check = command(args)
     assert "--nproc-per-node=4" in check and "--fsdp2" in check
     assert check[check.index("--micro-batch")+1] == "4"
     assert check[check.index("--chunk")+1] == "128"
+    assert check[check.index("--save-total-limit")+1] == "3"
+    assert check[check.index("--val-manifest")+1] == "ref.jsonl"
     assert check[check.index("--steps")+1] == "2"
     args.mode, args.strategy = "train", "ddp"
     full = command(args)
