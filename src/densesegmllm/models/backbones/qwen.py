@@ -9,6 +9,23 @@ from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLIm
 from ..geometry.spatial import point_stats
 
 
+class LinearPatchProjection(torch.nn.Module):
+    """Reuse the frozen Conv3d parameters when each input is exactly one patch."""
+    def __init__(self, conv):
+        super().__init__()
+        if (not isinstance(conv, torch.nn.Conv3d) or conv.groups != 1
+                or conv.padding != (0, 0, 0) or conv.dilation != (1, 1, 1)
+                or conv.stride != conv.kernel_size):
+            raise ValueError("Expected an unpadded, non-overlapping Qwen patch projection")
+        self.weight, self.bias = conv.weight, conv.bias
+
+    def forward(self, x):
+        if x.ndim != 5 or x.shape[1:] != self.weight.shape[1:]:
+            raise ValueError("Expected a single prepacked patch per batch entry")
+        y = torch.nn.functional.linear(x.flatten(1), self.weight.flatten(1), self.bias)
+        return y[:, :, None, None, None]
+
+
 def tiny_qwen(attention, vocab, *, dino_v1=False):
     kinds = (["linear_attention"] * 3 + ["full_attention"]) * 6 if dino_v1 else [
         "linear_attention", "full_attention"]
@@ -47,6 +64,9 @@ class FrozenTowers:
             self.qwen = Qwen3_5ForConditionalGeneration.from_pretrained(
                 path, dtype=dtype, local_files_only=True, attn_implementation=args.attention)
         self.qwen.to(device, dtype).eval().requires_grad_(False)
+        if getattr(args, "linear_patches", False):
+            embed = self.qwen.model.visual.patch_embed
+            embed.proj = LinearPatchProjection(embed.proj).eval()
         self.deferred_merger = None
         if args.variant.startswith("DINO-") and getattr(args, "injection", "premerge") == "premerge":
             # The HF ViT calls its merger unconditionally. Keep the original frozen

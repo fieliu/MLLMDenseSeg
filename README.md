@@ -109,7 +109,7 @@ Stuff 保留面积至少占全图 0.5% 的前九个类别，剩余有效像素�
 上面的检查只跑一次更新。建议先在纯分割实验中测量交换数字前后的前景 IoU 及双正确率，再考虑下方的 5,000 步实验。采样总数为 160,000，问答占 15%。小数据源可能重复采样。训练结束后需要独立检查生成映射表的正确性、分割效果及普通问答中的误触发率。
 
 ~~~bash
-python -m densesegmllm.training.train --recipe configs/train/sft_mixed.toml --chunk 64 --max-seq-len 1024 --gradient-checkpointing --output outputs/sft-mixed
+python -m densesegmllm.training.train --recipe configs/train/sft_mixed.toml --chunk 64 --max-seq-len 1024 --linear-patches --output outputs/sft-mixed
 ~~~
 
 ### 自定义联合训练清单
@@ -183,6 +183,7 @@ python -m densesegmllm.evaluation.swap outputs/pilot-b4/step-000010 --manifest d
 
 ## 加速与恢复
 
+- 对已切成单个图像块的 Qwen 输入，`--linear-patches` 将原有冻结的三维卷积核展开为矩阵，一次乘法完成每块的投影。适用于原生 Conv3d 明显耗时的环境。BF16 下舍入误差可能影响预测，进行消融时各组应保持一致。默认沿用原生卷积，恢复训练时保持原选项。
 - 单卡默认 BF16、PyTorch SDPA、CUDA 融合 AdamW。每进程微批为 1，有效批量为进程数乘 `--accum`。真实训练默认累积 32 次，使用 5% 预热和余弦退火。在多卡环境可用 `accelerate launch --multi_gpu --num_processes 2 -m densesegmllm.training.train ...`，按进程数调整累积步数。
 - 兼容环境中安装 FlashAttention-2 后通过 `--attention flash_attention_2` 指定 Qwen 后端。Qwen3.5 线性注意力的可选快速实现还依赖 `flash-linear-attention` 和 `causal-conv1d`。以实际启动日志和测速为准。
 - `--gradient-checkpointing` 对语言层重计算。全词表损失另按 `--chunk 64` 个空间位置分块重计算。显存紧张时可降至 16，词表大小不变。

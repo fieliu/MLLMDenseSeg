@@ -50,6 +50,8 @@ def options():
     p.add_argument("--attention", choices=("sdpa", "flash_attention_2"), default="sdpa")
     p.add_argument("--precision", choices=("bf16", "no"), default="bf16")
     p.add_argument("--gradient-checkpointing", action="store_true")
+    p.add_argument("--linear-patches", action="store_true",
+                   help="Apply Qwen's frozen 3D kernel as a matrix to prepacked patches")
     recipe = p.parse_args().recipe
     if recipe:
         with recipe.open("rb") as f:
@@ -140,6 +142,7 @@ def main():
     start = 0
     if args.resume:
         state = json.loads((args.resume / "run.json").read_text(encoding="utf-8"))
+        state["config"].setdefault("linear_patches", False)
         if v1:
             state["config"].setdefault("max_seq_len", 1024)
         if state["config"] != config:
