@@ -117,18 +117,23 @@ class FrozenTowers:
     @torch.no_grad()
     def extract(self, rgb):
         s = self.grid_size
-        inp = self.processor(images=rgb, do_resize=False, do_rescale=False, return_tensors="pt")
-        if inp.image_grid_thw.tolist() != [[1, s, s]]:
-            raise ValueError("Expected one square image with 16-pixel patches")
-        vis = self.qwen.model.visual(inp.pixel_values.to(self.device, self.dtype), grid_thw=self.grid)
-        pre = vis.last_hidden_state.view(s//2, s//2, 2, 2, -1).permute(0, 2, 1, 3, 4)
-        pre = pre.reshape(1, s*s, -1)
+        images = list(rgb.unbind()) if rgb.ndim == 4 else [rgb]
+        b = len(images)
+        if self.geometry and rgb.ndim != 3:
+            raise ValueError("Geometry requires one unbatched image")
+        inp = self.processor(images=images, do_resize=False, do_rescale=False, return_tensors="pt")
+        if inp.image_grid_thw.tolist() != [[1, s, s]] * b:
+            raise ValueError("Expected square images with 16-pixel patches")
+        vis = self.qwen.model.visual(inp.pixel_values.to(self.device, self.dtype),
+                                     grid_thw=self.grid.expand(b, -1).contiguous())
+        pre = vis.last_hidden_state.view(b, s//2, s//2, 2, 2, -1).permute(0, 1, 3, 2, 4, 5)
+        pre = pre.reshape(b, s*s, -1)
         if self.dino is None:
             return pre.float(), vis.pooler_output, None
         rgb = rgb.to(self.device)
         mean = rgb.new_tensor([.485, .456, .406])[:, None, None]
         std = rgb.new_tensor([.229, .224, .225])[:, None, None]
-        d = self.dino(((rgb - mean) / std).to(self.dtype)[None]).last_hidden_state
+        d = self.dino(((rgb - mean) / std).to(self.dtype).reshape(b, 3, s*16, s*16)).last_hidden_state
         features = torch.cat((pre, d[:, 1 + self.dino.config.num_register_tokens:]), -1)
         stats = None
         if self.geometry:
@@ -145,17 +150,18 @@ class FrozenTowers:
     def merge_fused(self, fused):
         """Restore Qwen's contiguous 2x2 patch groups from the row-major dense grid."""
         s = self.grid_size
-        grouped = fused.reshape(s // 2, 2, s // 2, 2, -1).permute(0, 2, 1, 3, 4)
-        return self.deferred_merger(grouped.reshape(s * s, -1).to(self.dtype))
+        grouped = fused.reshape(len(fused), s // 2, 2, s // 2, 2, -1).permute(0, 1, 3, 2, 4, 5)
+        return self.deferred_merger(grouped.reshape(-1, fused.size(-1)).to(self.dtype))
 
-    def language_inputs(self, ids, merged):
+    def language_inputs(self, ids, merged, mask=None):
         q = self.qwen
         image = ids == q.config.image_token_id
         x = q.get_input_embeddings()(ids).clone()
         x[image] = merged.to(x.dtype)
-        mask = torch.ones_like(ids)
+        if mask is None:
+            mask = torch.ones_like(ids)
         pos = q.model.compute_3d_position_ids(
-            input_ids=ids, inputs_embeds=x, image_grid_thw=self.grid,
+            input_ids=ids, inputs_embeds=x, image_grid_thw=self.grid.expand(len(ids), -1).contiguous(),
             attention_mask=mask, mm_token_type_ids=image.long())
         return x, pos, mask, image
 

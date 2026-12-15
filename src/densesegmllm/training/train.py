@@ -17,7 +17,7 @@ from ..models.backbones.qwen import FrozenTowers
 from ..models.heads.vocabulary import dense_loss
 from ..models.segmenter import Segmenter
 from ..models.dino import VARIANTS
-from .dino import Mixture, build_model, initialize, supervised_step
+from .dino import Mixture, build_model, initialize, supervised_batch
 from .distributed import accumulation, clip_shards, load_shards, save_shards, shard_segmenter
 
 
@@ -43,6 +43,7 @@ def options():
     p.add_argument("--save-every", type=int, default=500)
     p.add_argument("--accum", type=int)
     p.add_argument("--global-batch", type=int)
+    p.add_argument("--micro-batch", type=int, default=1)
     p.add_argument("--fsdp2", action="store_true", help="Shard DINO trainable parameters using torchrun")
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--width", type=int)
@@ -66,6 +67,8 @@ def options():
         p.set_defaults(**train)
     args = p.parse_args()
     args.sources = spec["source"] if recipe else None
+    if args.micro_batch != 1 and (args.variant not in VARIANTS or args.injection != "premerge"):
+        p.error("Multi-image batches require DINO V1 with premerge injection")
     if not (args.smoke or args.manifest or args.sources) or (args.manifest and recipe):
         p.error("Choose --manifest, --recipe or --smoke. Recipes support --smoke.")
     if (args.fsdp2 or recipe or args.lora_rank or args.init_from or args.mapping == "rules") and args.variant not in VARIANTS:
@@ -125,7 +128,7 @@ def main():
     acc = Accelerator(mixed_precision=args.precision)
     if acc.distributed_type not in (DistributedType.NO, DistributedType.MULTI_GPU, DistributedType.MULTI_CPU):
         raise ValueError("Use torchrun with DDP or --fsdp2, without external sharding plugins")
-    args.accum = accumulation(args.global_batch, args.accum, acc.num_processes)
+    args.accum = accumulation(args.global_batch, args.accum, acc.num_processes, args.micro_batch)
     acc.gradient_accumulation_steps = args.accum
     device = acc.device
     if args.attention == "flash_attention_2" and (device.type != "cuda" or args.precision != "bf16"):
@@ -145,6 +148,8 @@ def main():
     if not args.fsdp2:
         config.pop("fsdp2")
     config.pop("global_batch")
+    if args.micro_batch == 1:
+        config.pop("micro_batch")
     if not v1:
         for key in ("sources", "text_weight", "lora_rank", "lora_lr", "injection", "max_seq_len"):
             config.pop(key)
@@ -188,15 +193,17 @@ def main():
             load_shards(net, optimizer, args.resume)
         acc.load_state(str(args.resume))
     if v1:
-        batches = (dataset[i * acc.num_processes + acc.process_index]
+        batches = ([dataset[(i * args.micro_batch + j) * acc.num_processes + acc.process_index]
+                    for j in range(args.micro_batch)]
                    for i in range(start * args.accum, args.steps * args.accum))
     else:
         batches = samples(dataset, args.seed, start * args.accum, acc.process_index, acc.num_processes)
     table = towers.qwen.lm_head.weight
+    batch = args.accum * acc.num_processes * args.micro_batch
     acc.print(f"{args.variant} smoke={args.smoke} vocab={table.size(0)} device={device} "
               f"attention={args.attention} precision={args.precision} "
               f"fsdp2={args.fsdp2} world={acc.num_processes} accum={args.accum} "
-              f"effective_batch={args.accum * acc.num_processes}")
+              f"micro_batch={args.micro_batch} effective_batch={batch}")
     warmup = max(1, round(args.warmup * args.steps))
     for step in range(start + 1, args.steps + 1):
         tick = time.perf_counter()
@@ -216,8 +223,8 @@ def main():
             with nullcontext() if args.fsdp2 else acc.accumulate(net):
                 with acc.autocast():
                     if v1:
-                        loss, stats = supervised_step(net, towers, sample, args.chunk, args.text_weight,
-                                                      args.max_seq_len)
+                        loss, stats = supervised_batch(net, towers, sample, args.chunk, args.text_weight,
+                                                       args.max_seq_len)
                     else:
                         loss, stats = legacy_step(net, towers, sample, args.chunk)
                 acc.backward(loss)
@@ -227,15 +234,15 @@ def main():
                         raise FloatingPointError(f"Non-finite gradient at step {step}")
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
-            totals[0] += loss.detach()
+            totals[0] += loss.detach() * args.micro_batch
             totals[1:] += stats
         loss_sum, legal, correct, count, dense, n_seg = acc.reduce(totals, reduction="sum").tolist()
-        batch = args.accum * acc.num_processes
         report = dict(step=step, loss=loss_sum / batch, segmentation_samples=int(n_seg),
                       dense_loss=dense/n_seg if n_seg else None, weighted_text_loss=(loss_sum-dense)/batch,
                       legal_rate=legal/count if count else None, grid_accuracy=correct/count if count else None,
                       grad_norm=norm.item(), lr=optimizer.param_groups[0]["lr"],
                       seconds=time.perf_counter() - tick)
+        report["samples_per_second"] = batch / report["seconds"]
         if args.lora_rank:
             report["lora_lr"] = optimizer.param_groups[1]["lr"]
         if device.type == "cuda":

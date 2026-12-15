@@ -18,7 +18,7 @@ def test_two_process_mixed_sft_and_fsdp_resume(tmp_path):
     base = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
             "-m", "densesegmllm.training.train", "--recipe", "configs/train/sft_check.toml",
             "--smoke", "--smoke-vocab", "256", "--precision", "no", "--linear-patches",
-            "--accum", "2", "--steps", "3", "--save-every", "1"]
+            "--micro-batch", "2", "--accum", "2", "--steps", "3", "--save-every", "1"]
 
     def run(name, *options):
         folder = tmp_path / name
@@ -26,7 +26,7 @@ def test_two_process_mixed_sft_and_fsdp_resume(tmp_path):
                        timeout=180, check=True)
         rows = [json.loads(s) for s in (folder / "train.jsonl").read_text().splitlines()]
         assert rows[-1]["step"] == 3
-        assert any(0 < r["segmentation_samples"] < 4 for r in rows)
+        assert any(0 < r["segmentation_samples"] < 8 for r in rows)
         return load_file(str(folder / "step-000003/model.safetensors"))
 
     ddp = run("ddp")

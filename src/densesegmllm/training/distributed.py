@@ -6,16 +6,18 @@ import torch.distributed as dist
 from safetensors.torch import load_file, save_file
 
 
-def accumulation(global_batch, accum, world):
+def accumulation(global_batch, accum, world, micro_batch=1):
+    if micro_batch < 1:
+        raise ValueError("Micro batch size must be positive")
     if global_batch is None:
         if not accum or accum < 1:
             raise ValueError("Per-rank accumulation must be positive")
         return accum
     if accum is not None:
         raise ValueError("Use either global_batch or per-rank accum")
-    if global_batch < 1 or global_batch % world:
-        raise ValueError(f"Global batch {global_batch} must be divisible by world size {world}")
-    return global_batch // world
+    if global_batch < 1 or global_batch % (world * micro_batch):
+        raise ValueError(f"Global batch {global_batch} must be divisible by {world} x {micro_batch}")
+    return global_batch // (world * micro_batch)
 
 
 def shard_segmenter(model, device, world):

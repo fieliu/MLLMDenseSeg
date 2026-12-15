@@ -54,7 +54,7 @@ class DenseBlock(nn.Module):
             self.gate_up = nn.Linear(width, 6 * width, bias=False)
             self.down = nn.Linear(3 * width, width, bias=False)
 
-    def forward(self, dense, context):
+    def forward(self, dense, context, context_mask=None):
         def heads(x):
             return x.unflatten(-1, (8, -1)).transpose(1, 2)
 
@@ -62,9 +62,11 @@ class DenseBlock(nn.Module):
         kv = self.context_kv(self.h_norm(context.float()))
         if not self.baseline:
             kv = torch.cat((self.dense_kv(x), kv), dim=1)
+            if context_mask is not None:
+                context_mask = F.pad(context_mask, (0, x.size(1)), value=True)
         k, v = kv.chunk(2, dim=-1)
         result = F.scaled_dot_product_attention(heads(self.q(x)), heads(k), heads(v),
-                                                is_causal=False)
+                                                attn_mask=context_mask, is_causal=False)
         dense = dense + self.out(result.transpose(1, 2).flatten(2))
         if not self.baseline:
             gate, up = self.gate_up(self.norm(dense)).chunk(2, dim=-1)
@@ -136,13 +138,13 @@ class DinoSegmenter(nn.Module):
                      in enumerate(zip(self.inject_layers, self.inject))}
         return fine + self.position, merged, residuals
 
-    def _language(self, towers, ids, merged, residuals, *, cache=None, generate=False):
+    def _language(self, towers, ids, merged, residuals, *, cache=None, generate=False, mask=None):
         # Only prefill contains image tokens. Incremental decoding reuses Qwen's cache.
         core = towers.qwen.model
         lm = core.language_model
         deltas = {}
         if cache is None:
-            x, pos, mask, image = towers.language_inputs(ids, merged)
+            x, pos, mask, image = towers.language_inputs(ids, merged, mask)
             idx = image[0].nonzero().flatten()
             for layer, delta in residuals.items():
                 # Build the scattering operation outside the checkpointed layer.
@@ -176,21 +178,26 @@ class DinoSegmenter(nn.Module):
                      past_key_values=cache, use_cache=generate)
         return out.last_hidden_state, tuple(states[i] for i in self.read_layers), out.past_key_values
 
-    def readout(self, fine, states):
+    def readout(self, fine, states, mask=None):
+        context_mask = mask[:, None, None, :].bool() if mask is not None else None
         for block, state in zip(self.blocks, states):
-            fine = block(fine, state)
+            fine = block(fine, state, context_mask)
         return self.project(fine)
 
-    def forward(self, towers, visual, ids, *, segment=True):
+    def forward(self, towers, visual, ids, *, segment=True, mask=None, seg_rows=None):
         """Teacher forcing. ids include the answer prefix up to and including <SEG>."""
         fine, merged, residuals = self.align(towers, visual)
-        hidden, states, _ = self._language(towers, ids, merged, residuals)
+        hidden, states, _ = self._language(towers, ids, merged, residuals, mask=mask)
+        if seg_rows is not None:
+            fine = fine.index_select(0, seg_rows)
+            states = tuple(h.index_select(0, seg_rows) for h in states)
+            mask = mask.index_select(0, seg_rows)
         if not segment and self.sync_qa:
             # Other ranks may be segmenting. Participate in the same gradient
             # reductions with zero contribution, without evaluating the expert.
             zero = sum(p.reshape(-1)[0] * 0 for p in self.parameters())
             hidden = hidden + zero.to(hidden.dtype)
-        return (self.readout(fine, states) if segment else None), hidden
+        return (self.readout(fine, states, mask) if segment else None), hidden
 
     @torch.no_grad()
     def generate(self, towers, visual, prompt_ids, max_tokens=64, chunk=64):

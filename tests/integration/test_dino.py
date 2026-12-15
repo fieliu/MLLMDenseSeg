@@ -8,7 +8,7 @@ import torch
 from densesegmllm.data.segmentation import SegmentationData
 from densesegmllm.models.backbones.qwen import FrozenTowers
 from densesegmllm.models.dino import DinoSegmenter, MARKER, response_ids
-from densesegmllm.training.dino import Mixture, supervised_step
+from densesegmllm.training.dino import Mixture, supervised_batch, supervised_step
 
 
 def fixture(variant="DINO-B", injection="premerge", rank=0, checkpoint=False):
@@ -76,6 +76,27 @@ def test_qa_does_not_run_expert():
     assert m.d_align[-1].weight.grad.norm() > 0
     assert m.scales.grad.abs().min() > 0
     assert m.lora[-1].up.weight.grad.norm() > 0
+
+
+def test_multibatch_matches_independent_variable_length_examples():
+    towers, model, (x, labels, prompt, codes) = fixture(rank=2)
+    multi = torch.cat((labels[:, :1], labels[:, 1:] * .25, labels[:, 1:] * .75), dim=1)
+    samples = [
+        (x, labels, prompt, codes, ""),
+        (1 - x, None, "What is the shape of the object?", [], "A red rectangle."),
+        (x.flip(2), multi, "Segment left and right parts.", [8, 5, 1], "other=8\nleft=5\nright=1\n"),
+    ]
+    results = [supervised_step(model, towers, s, 8, 1.) for s in samples]
+    expected = torch.stack([r[0] for r in results]).mean()
+    expected.backward()
+    grads = {k: p.grad.clone() for k, p in model.named_parameters()}
+    model.zero_grad(set_to_none=True)
+    loss, stats = supervised_batch(model, towers, samples, 8, 1.)
+    loss.backward()
+    torch.testing.assert_close(loss, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(stats, sum(r[1] for r in results))
+    for name, p in model.named_parameters():
+        torch.testing.assert_close(p.grad, grads[name], atol=1e-5, rtol=1e-4, msg=name)
 
 
 @torch.no_grad()

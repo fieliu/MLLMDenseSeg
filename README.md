@@ -117,15 +117,17 @@ python scripts/train_sft.py --gpus 1 --mode train --output outputs/sft-mixed
 
 在仓库根目录、已安装本项目及依赖的环境中启动。默认使用 DDP，`--strategy fsdp2` 启用 PyTorch 原生 `fully_shard`。两种模式都在每张卡保留冻结的 Qwen3.5、DINOv3 和 LM Head。FSDP2 只对融合模块、密集专家、投影和 LoRA 的参数、梯度及优化器状态分片。问答样本跳过密集专家计算，对该分支提供零梯度，以便和正在处理分割的其他进程同步。
 
-`sft_mixed.toml` 的全局批量固定为 32。每个进程一次读一张图，2、4、8 卡分别累积 16、8、4 次。所有进程按全局位置取样，混合比例按整个 5,000 步计算。不要额外传 `--accum`。旧配置里的 `accum` 仍表示每进程累积次数。
+`sft_mixed.toml` 的全局批量固定为 32。通过 `--micro-batch` 设置每张卡同时处理的图片数，程序按 `32 ÷ GPU 数 ÷ 每卡图片数` 计算梯度累积次数，要求整除。默认每卡 1 张。若设为 4，单卡、双卡、四卡、八卡分别累积 8、4、2、1 次。所有进程按全局位置取样，混合比例按整个 5,000 步计算。不要额外传 `--accum`。旧配置里的 `accum` 仍表示每进程累积次数。
+
+多图训练适用于 DINO V1 的 `premerge` 模式。图像编码和语言模型前向按批执行。变长文本在右侧补齐，语言模型与密集专家都屏蔽补齐位置。一个微批可以同时包含不同类别数的分割任务和普通问答。密集专家仅处理有掩码的图片，每张图独立计算文本和分割损失，再对样本取平均。`--chunk` 控制每次计算全词表的位置数，可与每卡图片数分开调整。比较速度时固定全局批量和样本，排除预热步骤，再检查 `samples_per_second` 与 `peak_MiB`。恢复训练需沿用原微批大小和词表分块大小。
 
 ~~~bash
 # 四卡示例。默认 check 模式使用正式配方的前 64 次采样，独立运行两步。
-python scripts/train_sft.py --gpus 4 --strategy ddp --output outputs/check-ddp4
-python scripts/train_sft.py --gpus 4 --strategy fsdp2 --output outputs/check-fsdp4
+python scripts/train_sft.py --gpus 4 --micro-batch 4 --strategy ddp --output outputs/check-ddp4
+python scripts/train_sft.py --gpus 4 --micro-batch 4 --strategy fsdp2 --output outputs/check-fsdp4
 # 正式运行和断点续训示例，选用同样的策略、GPU 数和训练配置。
-python scripts/train_sft.py --gpus 4 --strategy ddp --mode train --output outputs/sft4
-python scripts/train_sft.py --gpus 4 --strategy ddp --mode train --output outputs/sft4 --resume outputs/sft4/step-001250
+python scripts/train_sft.py --gpus 4 --micro-batch 4 --strategy ddp --mode train --output outputs/sft4
+python scripts/train_sft.py --gpus 4 --micro-batch 4 --strategy ddp --mode train --output outputs/sft4 --resume outputs/sft4/step-001250
 ~~~
 
 加 `--dry-run` 只打印预算和启动命令。实际启动时检查 GPU 数量、模型配置、分片及每个来源首条样本，并检查 Stuff 额外图片路径。迁移到新实例时注意恢复 `weights`、`data` 下的外部链接及其目标文件。启动脚本每 1,250 步及末步保存，DINO-B 当前配置每份检查点约 412 MiB。FSDP2 保存时将训练权重和优化器状态汇总至主进程的 CPU 内存，导出的 `model.safetensors` 可用于现有评测。两步检查使用短学习率计划，正式训练请换新目录。
@@ -202,7 +204,7 @@ python -m densesegmllm.evaluation.swap outputs/pilot-b4/step-000010 --manifest d
 ## 加速与恢复
 
 - 对已切成单个图像块的 Qwen 输入，`--linear-patches` 将原有冻结的三维卷积核展开为矩阵，一次乘法完成每块的投影。适用于原生 Conv3d 明显耗时的环境。BF16 下舍入误差可能影响预测，进行消融时各组应保持一致。默认沿用原生卷积，恢复训练时保持原选项。
-- 单卡默认 BF16、PyTorch SDPA、CUDA 融合 AdamW。每进程微批为 1，有效批量为进程数乘 `--accum`。真实训练默认累积 32 次，使用 5% 预热和余弦退火。在多卡环境可用 `accelerate launch --multi_gpu --num_processes 2 -m densesegmllm.training.train ...`，按进程数调整累积步数。
+- 单卡默认 BF16、PyTorch SDPA、CUDA 融合 AdamW。有效批量为进程数 × 每卡微批 × 累积次数。未指定配方时真实训练默认累积 32 次，使用 5% 预热和余弦退火。
 - 兼容环境中安装 FlashAttention-2 后通过 `--attention flash_attention_2` 指定 Qwen 后端。Qwen3.5 线性注意力的可选快速实现还依赖 `flash-linear-attention` 和 `causal-conv1d`。以实际启动日志和测速为准。
 - `--gradient-checkpointing` 对语言层重计算。全词表损失另按 `--chunk 64` 个空间位置分块重计算。显存紧张时可降至 16，词表大小不变。
 - 在 CUDA 设备上运行 `python tools/diagnostics/bench_vocab.py --chunks 64 16` 可单测 1,024 个位置、2,048 维、248,320 个词表位置的随机输出层。显存统计扣除了已分配的输入和权重，结果仅覆盖输出层及损失的前向与反向。

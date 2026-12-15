@@ -1,4 +1,4 @@
-"""DINO V1 data mixtures and text supervision. Supports one image per microbatch."""
+"""DINO V1 data mixtures and text supervision."""
 import json
 from pathlib import Path
 import random
@@ -130,7 +130,11 @@ def _text_ce(h, table, y):
 
 
 def supervised_step(net, towers, sample, chunk, text_weight, max_seq_len=1024):
-    rgb, labels, prompt, symbols, answer = sample
+    return supervised_batch(net, towers, [sample], chunk, text_weight, max_seq_len)
+
+
+def _encode(towers, sample, max_seq_len):
+    _, labels, prompt, symbols, answer = sample
     prefix, codes = towers.encode(prompt, symbols)
     is_seg = labels is not None
     # Encode the marker separately so its IDs have an unambiguous suffix even
@@ -141,19 +145,49 @@ def supervised_step(net, towers, sample, chunk, text_weight, max_seq_len=1024):
     if ids.size(1) > max_seq_len:
         raise ValueError(f"Sequence length {ids.size(1)} exceeds --max-seq-len {max_seq_len} "
                          "including image tokens. Refusing to truncate the mapping or marker.")
-    features, hidden = net(towers, towers.extract(rgb), ids, segment=is_seg)
-    table = towers.qwen.lm_head.weight
+    return ids[0], codes, target
+
+
+def supervised_batch(net, towers, samples, chunk, text_weight, max_seq_len=1024):
+    """Batch both backbones, then average the per-image losses with equal weight."""
+    encoded = [_encode(towers, sample, max_seq_len) for sample in samples]
+    sequences = [row[0] for row in encoded]
+    ids = torch.nn.utils.rnn.pad_sequence(sequences, batch_first=True, padding_value=0)
+    mask = None
+    if len(samples) > 1:
+        lengths = ids.new_tensor([seq.numel() for seq in sequences])
+        mask = (torch.arange(ids.size(1), device=ids.device) < lengths[:, None]).long()
+    seg = [i for i, sample in enumerate(samples) if sample[1] is not None]
+    rows = ids.new_tensor(seg) if 0 < len(seg) < len(samples) else None
+    rgb = torch.stack([sample[0] for sample in samples])
+    features, hidden = net(towers, towers.extract(rgb), ids, segment=bool(seg), mask=mask,
+                           seg_rows=rows)
+    stats = torch.zeros(5, device=ids.device)
+    losses = []
+    j = 0
+    for i, (seq, codes, target) in enumerate(encoded):
+        labels = samples[i][1]
+        grid = None if labels is None else features[j:j+1]
+        j += int(labels is not None)
+        loss, metrics = _image_loss(hidden[i, :seq.numel()], grid, towers.qwen.lm_head.weight,
+                                    codes, target, labels, chunk, text_weight)
+        losses.append(loss)
+        stats += metrics
+    return torch.stack(losses).mean(), stats
+
+
+def _image_loss(hidden, features, table, codes, target, labels, chunk, text_weight):
     text_ce = hidden.new_zeros((), dtype=torch.float32)
     if text_weight:
         # Assistant next-token loss only. The final position has no next target.
-        h = hidden[0, prefix.size(1) - 1:-1]
+        h = hidden[-len(target)-1:-1]
         pieces = [checkpoint(_text_ce, x, table, y, use_reentrant=False, preserve_rng_state=False)
                   for x, y in zip(h.split(chunk), target.split(chunk))]
         text_ce = torch.stack(pieces).sum() / len(target)
-    stats = torch.zeros(5, device=ids.device)
-    if not is_seg:
+    stats = torch.zeros(5, device=hidden.device)
+    if labels is None:
         return text_weight * text_ce, stats
-    labels = labels[None].to(ids.device)
+    labels = labels[None].to(hidden.device)
     loss, pred = dense_loss(features, table, codes, labels, chunk)
     matches = pred[..., None] == codes[:, None]
     mass = labels.sum(-1)

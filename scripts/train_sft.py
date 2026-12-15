@@ -20,7 +20,8 @@ RECIPE = Path("configs/train/sft_mixed.toml")
 def command(args):
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone",
            f"--nproc-per-node={args.gpus}", "-m", "densesegmllm.training.train",
-           "--recipe", str(RECIPE), "--chunk", "64", "--linear-patches",
+           "--recipe", str(RECIPE), "--chunk", str(args.chunk), "--linear-patches",
+           "--micro-batch", str(args.micro_batch),
            "--save-every", "1250", "--output", str(args.output)]
     if args.strategy == "fsdp2":
         cmd.append("--fsdp2")
@@ -34,6 +35,8 @@ def command(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--gpus", type=int, required=True)
+    p.add_argument("--micro-batch", type=int, default=1, help="Images per GPU per forward pass")
+    p.add_argument("--chunk", type=int, default=64, help="Number of positions per full-vocabulary chunk")
     p.add_argument("--strategy", choices=("ddp", "fsdp2"), default="ddp")
     p.add_argument("--mode", choices=("check", "train"), default="check")
     p.add_argument("--output", type=Path, required=True)
@@ -43,12 +46,13 @@ def main():
     recipe = tomllib.loads(RECIPE.read_text(encoding="utf-8"))
     train, sources = recipe["train"], recipe["source"]
     batch = train["global_batch"]
-    if args.gpus < 1 or batch % args.gpus:
-        p.error(f"GPU count must be a positive divisor of {batch}")
+    if min(args.gpus, args.micro_batch, args.chunk) < 1 or batch % (args.gpus * args.micro_batch):
+        p.error(f"Use positive settings and ensure GPUs × micro-batch divides {batch}")
     if batch * train["steps"] != sum(s["count"] for s in sources):
         p.error("Recipe budget does not match the source counts")
     steps = train["steps"] if args.mode == "train" else 2
-    print(f"world={args.gpus} accum={accumulation(batch, None, args.gpus)} "
+    print(f"world={args.gpus} micro_batch={args.micro_batch} "
+          f"accum={accumulation(batch, None, args.gpus, args.micro_batch)} "
           f"global_batch={batch} steps={steps} samples={steps * batch}")
     cmd = command(args)
     print(shlex.join(cmd), flush=True)
