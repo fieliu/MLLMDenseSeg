@@ -1,0 +1,67 @@
+# Single GPU. 160,000 sample draws, including 15% first-turn LLaVA conversations.
+[train]
+steps = 5000
+accum = 32
+lr = 0.0001
+warmup = 0.03
+text_weight = 1.0
+lora_rank = 8
+lora_lr = 0.00005
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcoco/index.json"
+count = 16000
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcoco+/index.json"
+count = 16000
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcocog/index.json"
+count = 16000
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refclef/index.json"
+count = 12000
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/sft/echo/index.json"
+count = 48000
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/sft/discover/index.json"
+count = 24000
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/reasonseg/index.json"
+count = 3600
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/sft/reason/index.json"
+count = 400
+mapping = "rules"
+
+[[source]]
+task = "qa"
+manifest = "data/sft/llava/index.json"
+count = 24000

@@ -1,5 +1,4 @@
 """DINO V1 data mixtures and text supervision. Supports one image per microbatch."""
-from functools import lru_cache
 import json
 from pathlib import Path
 import random
@@ -21,6 +20,7 @@ class Mixture:
     def __init__(self, sources, size, seed, smoke=False):
         self.seed = seed
         self.sources, self.cycle = [], []
+        self._orders = {}
         self.paired_sources = set()
         self.echo_sources = set()
         for i, src in enumerate(sources):
@@ -47,8 +47,14 @@ class Mixture:
             self.sources.append((kind, data, src["count"]))
             self.cycle.extend((i, j) for j in range(src["count"]))
 
-    @lru_cache(maxsize=8)
     def order(self, source, epoch):
+        # Cache one permutation per source, including the global schedule. A
+        # shared eight-entry LRU would reshuffle large shards on a nine-way mix.
+        if source not in self._orders or self._orders[source][0] != epoch:
+            self._orders[source] = (epoch, self._shuffle(source, epoch))
+        return self._orders[source][1]
+
+    def _shuffle(self, source, epoch):
         n = len(self.cycle) if source == -1 else len(self.sources[source][1])
         # A single source needs only its row shuffle, never a second cycle shuffle.
         if source == -1 and len(self.sources) == 1 and self.paired_sources:

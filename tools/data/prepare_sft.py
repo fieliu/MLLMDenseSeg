@@ -1,8 +1,10 @@
 """Prepare LLaVA, COCO-Stuff mapping tables and existing ReasonSeg explanations."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import io
+from itertools import islice
 import json
 from pathlib import Path
 import random
@@ -165,7 +167,7 @@ def remap(mask, names):
     return ["other"] + [names[i] for i in selected], lookup[mask]
 
 
-def stuff(data, root, blocked, dev):
+def stuff(data, root, blocked, dev, workers):
     names = {}
     for line in (root / "labels.txt").read_text(encoding="utf-8").splitlines():
         key, name = line.split(": ", 1)
@@ -183,20 +185,37 @@ def stuff(data, root, blocked, dev):
         writers = {key: stack.enter_context(Writer(root / key)) for key in
                    ("echo", "discover", "dev_echo", "dev_discover")}
         z = stack.enter_context(zipfile.ZipFile(data / "raw/stuffthingmaps_trainval2017.zip"))
-        for line in stack.enter_context(pairs.open(encoding="utf-8")):
-            row = json.loads(line)
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+
+        def convert(row):
             key = row["image_id"]
-            if key in blocked and key not in dev:
-                stats["heldout"] += 1
-                continue
-            split = "dev_" if key in dev else ""
             with Image.open(io.BytesIO(z.read(f"train2017/{key:012d}.png"))) as img:
                 classes, pixels = remap(np.asarray(img), names)
             if len(classes) < 3:
-                stats["less_than_two"] += 1
-                continue
+                return None
             name = f"{key:012d}.png"
             Image.fromarray(pixels).save(masks / name, compress_level=1)
+            return row, name, classes
+
+        def selected():
+            for line in stack.enter_context(pairs.open(encoding="utf-8")):
+                row = json.loads(line)
+                if row["image_id"] in blocked and row["image_id"] not in dev:
+                    stats["heldout"] += 1
+                else:
+                    yield row
+
+        def ordered_batches(rows):
+            while batch := list(islice(rows, 512)):
+                yield from pool.map(convert, batch)
+
+        for result in ordered_batches(selected()):
+            if result is None:
+                stats["less_than_two"] += 1
+                continue
+            row, name, classes = result
+            key = row["image_id"]
+            split = "dev_" if key in dev else ""
             photo, sep, member = row["image"].partition("::")
             image = relative(data.parent / photo, writers["echo"].folder) + sep + member
             codes = random.Random(key).sample(range(10), len(classes))
@@ -213,9 +232,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--tokenizer", default="weights/Qwen3.5-2B")
+    parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--sources", nargs="+", choices=["llava", "reason", "stuff"],
                         default=["llava", "reason", "stuff"])
     opts = parser.parse_args()
+    if opts.workers < 1:
+        parser.error("--workers must be positive")
     data = opts.data
     root = data / "sft"
     blocked, dev = blocked_images(data)
@@ -224,7 +246,7 @@ def main():
     if "reason" in opts.sources:
         reason(data, root)
     if "stuff" in opts.sources:
-        stuff(data, root, blocked, dev)
+        stuff(data, root, blocked, dev, opts.workers)
 
 
 if __name__ == "__main__":

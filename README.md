@@ -77,7 +77,42 @@ python -m densesegmllm.training.train --recipe configs/train/rules_vlm.toml --ma
 python -m densesegmllm.training.train --manifest data/vlm/coco/index.json --mapping rules --steps 1 --accum 2 --lora-rank 8 --lr 1e-4 --lora-lr 1e-4 --chunk 64 --max-seq-len 1024 --output outputs/vlm-coco-check
 ```
 
-### 联合训练（后续可选）
+### 映射表、推理分割和普通问答的混合 SFT
+
+先完成上一节的标注转换，并保留 `data/pilot/dev.jsonl`。另需以下文件。
+
+- `data/extended/llava/llava_instruct_150k.json` 及 `data/raw/train2014.zip`。每个对话只取首轮问题和回答，训练回答及结束符。
+- `data/raw/stuffthingmaps_trainval2017.zip` 和 [COCO-Stuff 类别文件](https://raw.githubusercontent.com/nightrome/cocostuff/master/labels.txt)，后者放到 `data/sft/labels.txt`。
+- `data/extended/panoptic/train2017_pairs.jsonl` 按图像列出 train2017 的照片位置，可复用 train2014 压缩包。每行至少包含 `{"image_id":9,"image":"data/raw/train2014.zip::train2014/COCO_train2014_000000000009.jpg"}`，也可直接指向仓库根目录下的 JPG。掩码读取 Stuff 标注。
+- `data/unpacked/ReasonSeg/explanatory/train.json` 提供已有解释，按图片名和问题匹配训练集掩码。
+
+在新目录生成分片。使用 `--sources llava reason stuff` 可选择尚未生成的部分。LLaVA 和 Stuff 训练数据排除三个 COCO 指代数据集所选划分的验证与测试图片，以及小样本开发集。Stuff 的 `dev_*` 仅存放小样本开发集里符合筛选条件的图。
+
+~~~bash
+python -m tools.data.prepare_sft --workers 6
+python -m tools.data.audit_vlm data/sft
+python -m tools.data.audit_vlm data/vlm --echo
+python -m densesegmllm.training.train --recipe configs/train/sft_check.toml --chunk 64 --max-seq-len 1024 --output outputs/sft-check
+~~~
+
+Stuff 保留面积至少占全图 0.5% 的前九个类别，剩余有效像素归入 other，255 仍忽略。每个样本配一条数字顺序相反的指令。表格中的单个数字对应一个词表位置。模型自回归生成文本，遇到 `<SEG>` 后并行预测网格，训练时使用标准答案作为上下文。
+
+| 来源 | 文本监督 | 单卡混训采样数 |
+| --- | --- | ---: |
+| 四个指代分割集 | 读取二值映射并复述，输出 `<SEG>` | 60,000 |
+| Stuff echo | 复述给定的多类数字表，输出 `<SEG>` | 48,000 |
+| Stuff discover | 根据图像列类，按指定升序或降序编号，输出 `<SEG>` | 24,000 |
+| ReasonSeg | 复述映射表，输出 `<SEG>` | 3,600 |
+| ReasonSeg explain | 复述映射表，给出原标注解释，输出 `<SEG>` | 400 |
+| LLaVA | 普通回答，无分割损失 | 24,000 |
+
+上面的检查只跑一次更新。建议先在纯分割实验中测量交换数字前后的前景 IoU 及双正确率，再考虑下方的 5,000 步实验。采样总数为 160,000，问答占 15%。小数据源可能重复采样。训练结束后需要独立检查生成映射表的正确性、分割效果及普通问答中的误触发率。
+
+~~~bash
+python -m densesegmllm.training.train --recipe configs/train/sft_mixed.toml --chunk 64 --max-seq-len 1024 --gradient-checkpointing --output outputs/sft-mixed
+~~~
+
+### 自定义联合训练清单
 
 准备四个 JSONL 清单，图像和掩码路径相对于各自清单。以下是每个文件的一行示例。正式训练前按图像和场景排除验证、测试样本。
 

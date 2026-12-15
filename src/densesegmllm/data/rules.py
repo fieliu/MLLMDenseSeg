@@ -85,6 +85,7 @@ def paired(rows):
         return rows.paired
     if rows is None or len(rows) % 2:
         return False
-    keys = ("image", "mask", "classes", "query", "mode", "reverse")
+    keys = ("image", "mask", "classes", "query", "mode")
     return all(a["symbols"] == b["symbols"][::-1] and all(a[k] == b[k] for k in keys)
+               and (a["reverse"] != b["reverse"]) == (a["mode"] == "discover")
                for a, b in zip(rows[::2], rows[1::2]))
