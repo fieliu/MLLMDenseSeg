@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from ..data.segmentation import SegmentationData, prepare_image
+from ..data.rules import examples, paired, read_rule
 from ..models.dino import MARKER, DinoSegmenter, eos_id, response_ids
 from ..models.heads.vocabulary import dense_loss
 
@@ -20,22 +21,34 @@ class Mixture:
     def __init__(self, sources, size, seed, smoke=False):
         self.seed = seed
         self.sources, self.cycle = [], []
+        self.paired_sources = set()
         for i, src in enumerate(sources):
             kind = src["task"]
             if kind not in ("seg", "list", "qa") or src["count"] <= 0:
                 raise ValueError("Expected seg/list/qa and a positive count")
             data = SegmentationData(None if smoke else src["manifest"], size,
                                     src.get("mapping", "fixed"), seed)
-            if data.mapping not in ("fixed", "swap", "random"):
+            if data.mapping not in ("fixed", "swap", "random", "rules"):
                 raise ValueError("Invalid mapping")
+            if data.mapping == "rules" and kind != "seg":
+                raise ValueError("Rule rows require segmentation supervision")
+            if data.mapping == "rules" and paired(data.rows):
+                self.paired_sources.add(i)
             self.sources.append((kind, data, src["count"]))
             self.cycle.extend((i, j) for j in range(src["count"]))
 
     @lru_cache(maxsize=8)
     def order(self, source, epoch):
         n = len(self.cycle) if source == -1 else len(self.sources[source][1])
-        indices = list(range(n))
-        random.Random(f"{self.seed}/{source}/{epoch}").shuffle(indices)
+        # A single source needs only its row shuffle, never a second cycle shuffle.
+        if source == -1 and len(self.sources) == 1 and self.paired_sources:
+            return range(n)
+        stride = 2 if source in self.paired_sources else 1
+        indices = list(range(0, n, stride))
+        rng = random.Random(f"{self.seed}/{source}/{epoch}")
+        rng.shuffle(indices)
+        if stride == 2:
+            return [j for i in indices for j in rng.sample([i, i + 1], 2)]
         return indices
 
     def __getitem__(self, offset):
@@ -44,6 +57,13 @@ class Mixture:
         kind, data, count = self.sources[src]
         epoch, i = divmod(repeat * count + j, len(data))
         row = self.order(src, epoch)[i]
+        if data.mapping == "rules":
+            rgb, labels, query, classes = data.example(row)
+            if data.rows is None:
+                record = next(examples(dict(query=query, classes=classes), row, self.seed))[1]
+            else:
+                record = data.rows[row]
+            return rgb, labels, *read_rule(record)
         if kind == "qa":
             if data.rows is None:
                 rgb = data.example(row)[0]

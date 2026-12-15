@@ -6,12 +6,12 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
+from ..data.rules import MARKER
 from .geometry.spatial import pool_grid
 from .heads.vocabulary import full_vocab_predict
 
 
 VARIANTS = ("DINO-Base", "DINO-S", "DINO-B")
-MARKER = "<SEG>"
 
 
 def response_ids(towers, text):

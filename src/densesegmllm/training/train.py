@@ -27,7 +27,7 @@ def options():
     data.add_argument("--smoke", action="store_true", help="Random tiny models and synthetic data")
     p.add_argument("--smoke-vocab", type=int, default=248320)
     p.add_argument("--variant", choices=("B0", "B1", "B2", "B4", *VARIANTS), default="DINO-B")
-    p.add_argument("--mapping", choices=("fixed", "swap", "random"), default="fixed")
+    p.add_argument("--mapping", choices=("fixed", "swap", "random", "rules"), default="fixed")
     p.add_argument("--injection", choices=("premerge", "early", "input", "full"), default="premerge")
     p.add_argument("--init-from", type=Path)
     p.add_argument("--text-weight", type=float, default=1.)
@@ -60,7 +60,7 @@ def options():
     args.sources = spec["source"] if recipe else None
     if not (args.smoke or args.manifest or args.sources) or (args.manifest and recipe):
         p.error("Choose --manifest, --recipe or --smoke. Recipes support --smoke.")
-    if (recipe or args.lora_rank or args.init_from) and args.variant not in VARIANTS:
+    if (recipe or args.lora_rank or args.init_from or args.mapping == "rules") and args.variant not in VARIANTS:
         p.error("Recipes, LoRA and stage transfers are for DINO V1")
     if args.lora_rank < 0 or args.lora_lr <= 0 or args.text_weight < 0 or not 0 < args.warmup < 1:
         p.error("Invalid LoRA, warmup or text loss setting")
