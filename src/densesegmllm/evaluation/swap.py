@@ -34,7 +34,7 @@ def evaluate(folder, manifest, digits, limit, generate=False, max_tokens=32):
     load_model(model, str(folder / "model.safetensors"))
     data = SegmentationData(manifest, args.size, "fixed", args.seed)
     count = min(len(data), limit)
-    totals = torch.zeros(5, device=device)
+    totals = torch.zeros(10, device=device)
     triggers = 0
     for i in range(count):
         rgb, y, query, classes = data.example(i)
@@ -62,12 +62,19 @@ def evaluate(folder, manifest, digits, limit, generate=False, max_tokens=32):
                     raw = full_vocab_predict(features, towers.qwen.lm_head.weight, args.chunk)
             matches.append(raw[0, :, None] == codes)
         a, b = matches
+        # Pixel counts under a piecewise-constant grid prediction. Keep the
+        # background-only accuracy for comparison on imbalanced binary masks.
+        fg, bg = y[:, 1], y[:, 0]
         totals += torch.stack((mass.sum(), (a * y).sum(), (b * y).sum(),
-                               ((a & b) * y).sum(), ((a.sum(-1) + b.sum(-1)) * mass).sum() / 2))
-    mass, normal, swapped, both, legal = totals.tolist()
+                               ((a & b) * y).sum(), ((a.sum(-1) + b.sum(-1)) * mass).sum() / 2,
+                               bg.sum(), (a[:, 1] * fg).sum(), fg.sum() + (a[:, 1] * bg).sum(),
+                               (b[:, 1] * fg).sum(), fg.sum() + (b[:, 1] * bg).sum()))
+    mass, normal, swapped, both, legal, bg, ia, ua, ib, ub = totals.tolist()
     return dict(smoke=args.smoke, images_or_expressions=count, digits=digits,
                 mode="generate" if generate else ("forced_marker" if v1 else "direct"),
                 trigger_rate=triggers/(2*count) if generate else None,
+                background_only_accuracy=bg/mass,
+                grid_fg_iou=ia/ua if ua else None, swapped_grid_fg_iou=ib/ub if ub else None,
                 accuracy=normal/mass, swapped_accuracy=swapped/mass,
                 both_correct=both/mass, legal_rate=legal/mass)
 
