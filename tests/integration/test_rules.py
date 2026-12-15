@@ -21,6 +21,7 @@ def test_rules(tmp_path):
     out = tmp_path / "rules"
     counts = export(src, out, 1)
     assert counts["train_fixed.jsonl"] == 3 and counts["train_paired.jsonl"] == 6
+    assert counts["train_01echo.jsonl"] == 6
     assert "train_heldout.jsonl" not in counts
     for name in counts:
         data = [json.loads(line) for line in (out / name).read_text().splitlines()]
@@ -31,6 +32,8 @@ def test_rules(tmp_path):
             assert (set(symbols) == {3, 7}) == ("heldout" in name)
             assert prompt.count(MARKER) == 1 and MARKER not in answer
             assert bool(answer) == ("assign" in name or "echo" in name)
+            if "01echo" in name:
+                assert sorted(symbols) == [0, 1] and not record["reverse"]
             if "assign" in name:
                 assert "outside =" not in prompt and "target =" not in prompt
                 assert answer == f"outside = {symbols[0]}\ntarget = {symbols[1]}\n"
@@ -80,3 +83,4 @@ def test_paired_rule_evaluation(tmp_path, monkeypatch):
     assert prompts == [r["prompt"] for r in pair]
     assert report["answer_exact"] == .5 and report["trigger_rate"] == 1.
     assert report["both_correct"] == 1. and report["swapped_grid_fg_iou"] == 1.
+    assert report["both_correct_fg"] == 1. and report["both_correct_bg"] is None

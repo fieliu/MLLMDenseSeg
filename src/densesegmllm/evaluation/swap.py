@@ -37,7 +37,7 @@ def evaluate(folder, manifest, digits, limit, generate=False, max_tokens=32, rul
     if rules and (not v1 or not paired(data.rows)):
         raise ValueError("Use a paired rule manifest with a DINO V1 checkpoint")
     count = min(len(data) // 2 if rules else len(data), limit)
-    totals = torch.zeros(10, device=device)
+    totals = torch.zeros(13, device=device)
     triggers = exact = 0
     for i in range(count):
         rgb, y, query, classes = data.example(2 * i if rules else i)
@@ -79,14 +79,18 @@ def evaluate(folder, manifest, digits, limit, generate=False, max_tokens=32, rul
         totals += torch.stack((mass.sum(), (a * y).sum(), (b * y).sum(),
                                ((a & b) * y).sum(), ((a.sum(-1) + b.sum(-1)) * mass).sum() / 2,
                                bg.sum(), (a[:, 1] * fg).sum(), fg.sum() + (a[:, 1] * bg).sum(),
-                               (b[:, 1] * fg).sum(), fg.sum() + (b[:, 1] * bg).sum()))
-    mass, normal, swapped, both, legal, bg, ia, ua, ib, ub = totals.tolist()
+                               (b[:, 1] * fg).sum(), fg.sum() + (b[:, 1] * bg).sum(),
+                               fg.sum(), ((a[:, 1] & b[:, 1]) * fg).sum(),
+                               ((a[:, 0] & b[:, 0]) * bg).sum()))
+    mass, normal, swapped, both, legal, bg, ia, ua, ib, ub, fg, both_fg, both_bg = totals.tolist()
     return dict(smoke=args.smoke, images_or_expressions=count, digits="manifest" if rules else digits,
                 mode="generate" if generate else ("forced_answer" if rules else
                                                    "forced_marker" if v1 else "direct"),
                 answer_exact=exact/(2*count) if generate else None,
                 trigger_rate=triggers/(2*count) if generate else None,
                 background_only_accuracy=bg/mass,
+                both_correct_fg=both_fg/fg if fg else None,
+                both_correct_bg=both_bg/bg if bg else None,
                 grid_fg_iou=ia/ua if ua else None, swapped_grid_fg_iou=ib/ub if ub else None,
                 accuracy=normal/mass, swapped_accuracy=swapped/mass,
                 both_correct=both/mass, legal_rate=legal/mass)

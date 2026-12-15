@@ -57,6 +57,7 @@ def examples(row, index, seed):
     start = rng.randrange(9)
     for group, mode, pair in (
         ("fixed", "given", [0, 1]), ("paired", "given", [0, 1]),
+        ("01echo", "echo", [0, 1]),
         ("random", "given", digits), ("echo", "echo", digits),
         ("assign", "assign", [start, start + 1]), ("heldout", "given", [3, 7]),
     ):

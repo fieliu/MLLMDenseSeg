@@ -39,6 +39,7 @@ python -m densesegmllm.training.train --mapping rules --manifest data/rules/trai
 | --- | --- | --- |
 | fixed | 给定 outside=0、target=1 | `<SEG>` |
 | paired | 同图同目标，0/1 与 1/0 各一次 | `<SEG>` |
+| 01echo | 与 paired 相同的目标和数字，要求先复述 | 映射表及 `<SEG>` |
 | random | 其他数字组合，打乱表格行序并配对交换 | `<SEG>` |
 | echo | 提供完整映射，要求按标准顺序复述 | 映射表及 `<SEG>` |
 | assign | 提供起始数字及类别顺序，要求连续编号 | 按规则生成映射表及 `<SEG>` |
@@ -179,7 +180,7 @@ python -m densesegmllm.training.train --manifest data/pilot/train.jsonl --varian
 python -m densesegmllm.evaluation.swap outputs/pilot-b4/step-000010 --manifest data/dev/dev.jsonl --digits 7 3
 ```
 
-`both_correct` 是两条指令都正确的有效像素比例，按网格预测与块内像素占比计分。它与正式评测的目标选择双正确率、原图 IoU 不同。
+`both_correct` 是两条指令都正确的有效像素比例，按网格预测与块内像素占比计分。`both_correct_fg` 和 `both_correct_bg` 分别以目标像素和背景像素为分母，用于排查只学会背景换码的情况。这些诊断与正式评测的目标选择双正确率、原图 IoU 不同。
 
 ## 加速与恢复
 
