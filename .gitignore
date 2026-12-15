@@ -1,0 +1,40 @@
+# Local research materials, including historical experiments
+/docs/
+
+# Local inputs and generated artifacts (root only)
+/data/
+/weights/
+/checkpoints/
+/outputs/
+/runs/
+/wandb/
+/logs/
+/.cache/
+/configs/local/
+*.safetensors
+*.ckpt
+*.pth
+*.pt
+
+# Python environments, builds and caches
+/.venv/
+/venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+/build/
+/dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.coverage
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+/.vscode/
+/.idea/
+.DS_Store
+Thumbs.db
