@@ -45,6 +45,41 @@ def write_json(path, value):
     temp.replace(path)
 
 
+def prune_for_save(root, limit):
+    """Drop one old non-best checkpoint before writing the next one.
+
+    This keeps the transient disk use at ``limit`` checkpoints instead of
+    ``limit + 1`` when checkpoints are large. The best and latest slots are
+    preserved by the normal commit after the save.
+    """
+    index = root / "checkpoints.json"
+    if not limit or not index.is_file():
+        return
+    state = json.loads(index.read_text(encoding="utf-8"))
+    while len(state["steps"]) >= limit:
+        best = state.get("best")
+        old = next((i for i in state["steps"] if not best or i != best["step"]), None)
+        if old is None:
+            break
+        folder = root / f"step-{old:06d}"
+        if folder.is_symlink() or folder.resolve().parent != root.resolve():
+            raise ValueError(f"Unsafe checkpoint directory {folder}")
+        meta = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+        if meta["owner"] != state["owner"] or meta["step"] != old:
+            raise ValueError(f"Checkpoint ownership mismatch {folder}")
+        for name in meta["files"]:
+            if Path(name).name != name:
+                raise ValueError("Invalid checkpoint filename")
+            (folder / name).unlink(missing_ok=True)
+        (folder / "run.json").unlink()
+        if not any(folder.iterdir()):
+            folder.rmdir()
+        state["steps"].remove(old)
+        remaining = state["steps"]
+        state["latest"] = f"step-{remaining[-1]:06d}" if remaining else None
+        write_json(index, state)
+
+
 def commit_checkpoint(folder, config, step, validation, limit):
     """Register only checkpoints created here. Never prune unrelated directories."""
     root = folder.parent

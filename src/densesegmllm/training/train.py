@@ -19,7 +19,7 @@ from ..models.segmenter import Segmenter
 from ..models.dino import VARIANTS
 from .dino import Mixture, build_model, initialize, supervised_batch
 from .distributed import accumulation, clip_shards, load_shards, save_shards, shard_segmenter
-from .checkpoints import commit_checkpoint, validate
+from .checkpoints import commit_checkpoint, prune_for_save, validate
 
 
 def options():
@@ -322,6 +322,9 @@ def main():
             folder = args.output / f"step-{step:06d}"
             if folder.exists() or folder.is_symlink():
                 raise FileExistsError(folder)
+            acc.wait_for_everyone()
+            if acc.is_main_process:
+                prune_for_save(args.output, args.save_total_limit)
             acc.wait_for_everyone()
             acc.save_state(str(folder))
             if args.fsdp2:
