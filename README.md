@@ -174,6 +174,19 @@ python -m densesegmllm.evaluation.swap outputs/b-u3/step-000500 --manifest data/
 python -m densesegmllm.evaluation.swap outputs/b-u3/step-000500 --manifest data/manifests/ref_dev.jsonl --digits 7 3 --generate
 ```
 
+### 完整的二值指代与推理分割评测
+
+使用 DINO-B premerge 检查点，安装 `.[vlm]` 依赖，保留原始 train2014.zip 和解压后的标注。长时间评测前请固定一份检查点的 `run.json` 和 `model.safetensors`，避免被训练轮换掉。
+
+~~~bash
+python -m tools.diagnostics.benchmark outputs/bench-sft1500/step-001500 --output outputs/bench-sft1500/greedy --batch 12 --chunk 512
+~~~
+
+- ReasonSeg 用 val、test 每图第一条问题。RefCOCO 和 RefCOCO+ 用 UNC 的 val、testA、testB，RefCOCOg 用 UMD 的 val、test。逐条评测全部表达，共 58,436 条。可用 `--datasets reasonseg` 单独运行。
+- 输入指定 background=0、target=1 并要求复述。用固定的表格和标记作为草稿，对因果模型逐位置核验完整词表的贪心结果。只要一个 token 不匹配，就丢弃对应草稿预测，从原提示重新生成，最多 32 个 token。真值掩码不参与推理。批量 BF16 和逐条缓存解码可能有数值差异。
+- 在完整词表取最大值，只有目标数字算前景。使用最近邻恢复网格、移除居中补边后还原到原图尺寸，忽略标签 255。未触发视为空掩码，样本 IoU 计零。无外部掩码精修。
+- 每个划分的 JSONL 记录每条表达的交并像素数、触发和草稿匹配情况。JSON 汇总 cIoU（总交集除以总并集）和 gIoU（逐条 IoU 的算术平均），单位为百分比。在相同数据、相同输出目录下重跑原命令即可续评。使用 `--limit` 调试时请另设目录。
+
 ## 本地验证
 
 在已安装匹配 CUDA 的 PyTorch 环境中执行以下命令。无需下载模型权重。
@@ -222,7 +235,7 @@ python -m densesegmllm.evaluation.swap outputs/pilot-b4/step-000010 --manifest d
 - `--gradient-checkpointing` 对语言层重计算。全词表损失另按 `--chunk 64` 个空间位置分块重计算。显存紧张时可降至 16，词表大小不变。
 - 在 CUDA 设备上运行 `python tools/diagnostics/bench_vocab.py --chunks 64 16` 可单测 1,024 个位置、2,048 维、248,320 个词表位置的随机输出层。显存统计扣除了已分配的输入和权重，结果仅覆盖输出层及损失的前向与反向。
 - `train.jsonl` 记录损失、合法符号率、网格准确率、梯度范数、耗时和峰值显存。每 `--save-every` 步及末步保存可训练层、优化器和随机状态。保持模型权重、清单、训练参数和进程数不变，原命令加 `--resume outputs/<运行名>/step-000500` 恢复中断的训练。
-- B0 至 B4 只支持分割训练。DINO V1 支持单轮 QA、LoRA、分割触发和密集输出，尚未实现正式 Benchmark 全套评测。
+- B0 至 B4 只支持分割训练。DINO V1 支持单轮 QA、LoRA、分割触发和密集输出。premerge 模型支持上文的 ReasonSeg 和三个指代分割数据集的全量评测。
 
 ## 代码放在哪里
 
