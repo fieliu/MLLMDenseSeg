@@ -41,6 +41,10 @@ def options():
                    help="Train the Qwen visual tower and merger (single process only)")
     p.add_argument("--backbone-lr", type=float, default=2e-5,
                    help="Learning rate for the unfrozen visual tower and merger")
+    p.add_argument("--lora-vision", action="store_true",
+                   help="Add LoRA to Qwen visual blocks and merger")
+    p.add_argument("--lora-dino", action="store_true",
+                   help="Add LoRA to the DINOv3 backbone")
     p.add_argument("--init-from", type=Path)
     p.add_argument("--resize-init", action="store_true",
                    help="Allow --init-from to change the image/grid size for DINO V1")
@@ -99,6 +103,8 @@ def options():
         p.error("--unfreeze-vision is for DINO V1")
     if args.backbone_lr <= 0:
         p.error("--backbone-lr must be positive")
+    if (args.lora_vision or args.lora_dino) and not args.lora_rank:
+        p.error("--lora-vision/--lora-dino require --lora-rank")
     if args.save_total_limit < 0 or (args.val_manifest and args.save_total_limit == 1):
         p.error("Use a nonnegative limit and allow at least two slots with validation")
     if args.val_manifest:
@@ -212,6 +218,8 @@ def main():
             state["config"].setdefault("lora_targets", "qv")
             state["config"].setdefault("unfreeze_vision", False)
             state["config"].setdefault("backbone_lr", 2e-5)
+            state["config"].setdefault("lora_vision", False)
+            state["config"].setdefault("lora_dino", False)
         if state["config"] != config:
             raise ValueError("Resume requires the original data, model and schedule settings")
         start = state["step"]

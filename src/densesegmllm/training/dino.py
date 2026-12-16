@@ -110,7 +110,9 @@ class Mixture:
 def build_model(towers, args):
     return DinoSegmenter(towers, args.variant, args.width, args.lora_rank, args.injection,
                          getattr(args, "read_layers", None),
-                         getattr(args, "lora_targets", "qv"))
+                         getattr(args, "lora_targets", "qv"),
+                         getattr(args, "lora_vision", False),
+                         getattr(args, "lora_dino", False))
 
 
 def initialize(model, folder, args):

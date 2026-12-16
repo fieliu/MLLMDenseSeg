@@ -86,7 +86,7 @@ def grid_encoding(side, width):
 class DinoSegmenter(nn.Module):
     """One image, unpadded context. Only adapters, experts and optional LoRA train."""
     def __init__(self, towers, variant, width, lora_rank=0, injection="premerge",
-                 read_layers=None, lora_targets="qv"):
+                 read_layers=None, lora_targets="qv", lora_vision=False, lora_dino=False):
         super().__init__()
         if variant not in VARIANTS or width % 8 or towers.geometry:
             raise ValueError("DINO V1 requires a DINO variant, width divisible by 8 and no depth")
@@ -149,6 +149,22 @@ class DinoSegmenter(nn.Module):
                     continue
                 for linear in modules:
                     self.lora.append(LowRank(linear, lora_rank))
+            if lora_vision:
+                for block in towers.qwen.model.visual.blocks:
+                    for linear in (block.attn.qkv, block.attn.proj,
+                                   block.mlp.linear_fc1, block.mlp.linear_fc2):
+                        self.lora.append(LowRank(linear, lora_rank))
+                merger = towers.deferred_merger
+                if merger is None:
+                    merger = towers.qwen.model.visual.merger
+                for linear in (merger.linear_fc1, merger.linear_fc2):
+                    self.lora.append(LowRank(linear, lora_rank))
+            if lora_dino:
+                for layer in towers.dino.model.layer:
+                    for linear in (layer.attention.q_proj, layer.attention.k_proj,
+                                   layer.attention.v_proj, layer.attention.o_proj,
+                                   layer.mlp.up_proj, layer.mlp.down_proj):
+                        self.lora.append(LowRank(linear, lora_rank))
 
     def align(self, towers, visual):
         pre, merged, _ = visual

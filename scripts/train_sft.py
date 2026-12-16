@@ -36,6 +36,10 @@ def command(args):
         cmd.extend(["--lora-targets", args.lora_targets])
     if args.unfreeze_vision:
         cmd.extend(["--unfreeze-vision", "--backbone-lr", str(args.backbone_lr)])
+    if args.lora_vision:
+        cmd.append("--lora-vision")
+    if args.lora_dino:
+        cmd.append("--lora-dino")
     if args.max_seq_len:
         cmd.extend(["--max-seq-len", str(args.max_seq_len)])
     if args.init_from:
@@ -74,6 +78,8 @@ def main():
     p.add_argument("--unfreeze-vision", action="store_true",
                    help="Train Qwen visual tower and merger (single process)")
     p.add_argument("--backbone-lr", type=float, default=2e-5)
+    p.add_argument("--lora-vision", action="store_true", help="LoRA on Qwen visual blocks and merger")
+    p.add_argument("--lora-dino", action="store_true", help="LoRA on the DINOv3 backbone")
     p.add_argument("--max-seq-len", type=int, help="Prompt, image tokens and answer combined")
     p.add_argument("--save-every", type=int, default=100)
     p.add_argument("--save-total-limit", type=int, default=3)
