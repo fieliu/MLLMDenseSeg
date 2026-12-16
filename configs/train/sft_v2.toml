@@ -1,9 +1,9 @@
-# V2 capacity run: DINOv3-L/16, 8x2048 dense experts (~0.5B), LoRA r32 on full-attention
-# QKVO + MLP. Same 160k mixture at 80% length (4,000 updates / 128k samples) and
-# the same 512 input as V1 for a capacity comparison. Data expansion and adaptive
-# 1024-token resolution are separate follow-up stages.
+# V2 capacity run: DINOv3-L/16, 8x2048 dense experts (~0.5B), LoRA r32 on
+# full-attention QKVO + MLP. Same 160k mixture and 512 input as V1 so that the
+# capacity/adaptation change is compared at constant data and resolution.
+# Adaptive 1024-token resolution and data expansion are follow-up stages.
 [train]
-steps = 4000
+steps = 5000
 global_batch = 32
 lr = 0.0001
 warmup = 0.03
@@ -14,57 +14,57 @@ lora_lr = 0.00005
 [[source]]
 task = "seg"
 manifest = "data/vlm/refcoco/index.json"
-count = 12800
+count = 16000
 mapping = "rules"
 echo = true
 
 [[source]]
 task = "seg"
 manifest = "data/vlm/refcoco+/index.json"
-count = 12800
+count = 16000
 mapping = "rules"
 echo = true
 
 [[source]]
 task = "seg"
 manifest = "data/vlm/refcocog/index.json"
-count = 12800
+count = 16000
 mapping = "rules"
 echo = true
 
 [[source]]
 task = "seg"
 manifest = "data/vlm/refclef/index.json"
-count = 9600
+count = 12000
 mapping = "rules"
 echo = true
 
 [[source]]
 task = "seg"
 manifest = "data/sft/echo/index.json"
-count = 38400
+count = 48000
 mapping = "rules"
 
 [[source]]
 task = "seg"
 manifest = "data/sft/discover/index.json"
-count = 19200
+count = 24000
 mapping = "rules"
 
 [[source]]
 task = "seg"
 manifest = "data/vlm/reasonseg/index.json"
-count = 2880
+count = 3600
 mapping = "rules"
 echo = true
 
 [[source]]
 task = "seg"
 manifest = "data/sft/reason/index.json"
-count = 320
+count = 400
 mapping = "rules"
 
 [[source]]
 task = "qa"
 manifest = "data/sft/llava/index.json"
-count = 19200
+count = 24000
