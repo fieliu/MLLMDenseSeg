@@ -1,0 +1,70 @@
+# Resolution-adaptation stage: same 160k mixture at 30% length (1,500 updates).
+# Initialize from the finished 512 stage with --init-from ... --resize-init.
+# Qwen3.5-2B's vision position table is 48x48=2304 patches, so 768 is its
+# native maximum; 48x48=2304 dense cells and 576 language image tokens.
+[train]
+steps = 1500
+global_batch = 32
+lr = 0.00005
+warmup = 0.03
+text_weight = 1.0
+lora_rank = 8
+lora_lr = 0.00005
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcoco/index.json"
+count = 4800
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcoco+/index.json"
+count = 4800
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcocog/index.json"
+count = 4800
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refclef/index.json"
+count = 3600
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/sft/echo/index.json"
+count = 14400
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/sft/discover/index.json"
+count = 7200
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/reasonseg/index.json"
+count = 1080
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/sft/reason/index.json"
+count = 120
+mapping = "rules"
+
+[[source]]
+task = "qa"
+manifest = "data/sft/llava/index.json"
+count = 7200

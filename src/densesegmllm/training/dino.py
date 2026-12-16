@@ -108,15 +108,20 @@ class Mixture:
 
 
 def build_model(towers, args):
-    return DinoSegmenter(towers, args.variant, args.width, args.lora_rank, args.injection)
+    return DinoSegmenter(towers, args.variant, args.width, args.lora_rank, args.injection,
+                         getattr(args, "read_layers", None),
+                         getattr(args, "lora_targets", "qv"))
 
 
 def initialize(model, folder, args):
     """Transfer adapters across stages, allowing new LoRA parameters only."""
     prev = json.loads((folder / "run.json").read_text(encoding="utf-8"))["config"]
-    for k in ("variant", "width", "size", "injection", "smoke", "smoke_vocab", "weights"):
+    for k in ("variant", "width", "injection", "smoke", "smoke_vocab", "weights"):
         if prev[k] != (str(args.weights) if k == "weights" else getattr(args, k)):
             raise ValueError(f"Incompatible initialization: {k}")
+    if prev["size"] != args.size and not getattr(args, "resize_init", False):
+        raise ValueError(f"Incompatible initialization: size {prev['size']} -> {args.size}; "
+                         "use --resize-init to adapt a DINO V1 stage to a new image/grid size")
     if args.smoke and prev["seed"] != args.seed:
         raise ValueError("Smoke backbones depend on the random seed")
     missing, unexpected = load_model(model, str(folder / "model.safetensors"), strict=False)

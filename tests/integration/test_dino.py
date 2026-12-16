@@ -1,14 +1,16 @@
 from types import SimpleNamespace
+import json
 import tomllib
 from pathlib import Path
 
 import pytest
 import torch
+from safetensors.torch import save_model
 
 from densesegmllm.data.segmentation import SegmentationData
 from densesegmllm.models.backbones.qwen import FrozenTowers
 from densesegmllm.models.dino import DinoSegmenter, MARKER, response_ids
-from densesegmllm.training.dino import Mixture, supervised_batch, supervised_step
+from densesegmllm.training.dino import Mixture, initialize, supervised_batch, supervised_step
 
 
 def fixture(variant="DINO-B", injection="premerge", rank=0, checkpoint=False):
@@ -65,6 +67,30 @@ def test_shared_grid_and_original_merger():
     q_only, original, _ = m.align(t, visual)
     torch.testing.assert_close(original, expected)
     assert not torch.allclose(fine, q_only) and not torch.allclose(merged, original)
+
+
+def test_resize_transfer_changes_only_the_grid(tmp_path):
+    # DINO V1 weights do not depend on the grid side; the position table is
+    # rebuilt at runtime. --resize-init must be explicit for a size change.
+    t, source, _ = fixture()
+    folder = tmp_path / "step-000001"
+    folder.mkdir()
+    save_model(source, str(folder / "model.safetensors"))
+    config = dict(variant="DINO-B", width=32, size=64, injection="premerge",
+                  smoke=True, smoke_vocab=256, weights="weights", seed=12, lora_rank=0)
+    (folder / "run.json").write_text(json.dumps({"config": config}), encoding="utf-8")
+    target_args = SimpleNamespace(**dict(config, size=128), resize_init=False)
+    t2 = FrozenTowers(SimpleNamespace(variant="DINO-B", size=128, smoke=True, smoke_vocab=256,
+                                      attention="sdpa", injection="premerge",
+                                      gradient_checkpointing=False), "cpu", torch.float32)
+    target = DinoSegmenter(t2, "DINO-B", 32, 0, "premerge")
+    with pytest.raises(ValueError, match="resize-init"):
+        initialize(target, folder, target_args)
+    target_args.resize_init = True
+    initialize(target, folder, target_args)
+    assert t2.grid_size == 8 and target.position.shape == (1, 64, 32)
+    assert torch.equal(target.q_align[1].weight, source.q_align[1].weight)
+    assert torch.equal(target.scales, source.scales)
 
 
 def test_qa_does_not_run_expert():

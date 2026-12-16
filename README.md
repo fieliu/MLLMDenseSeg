@@ -6,7 +6,7 @@
 
 默认主模型为 `DINO-B`，采用 `--injection premerge`。在 Qwen 原始 Merger 前做一次融合，计算 `F = Qwen_patch + α × MLP(LN(DINO_patch))`。α 为可训练标量，初值为 0.02。两路输入均取视觉编码器末层，DINOv3 固定为 ViT-B/16，变体名称只区分专家结构。
 
-- 语言分支将 F 按原生 2×2 顺序交给冻结 Merger。512×512 图像产生 256 个语言模型视觉 Token。
+- 语言分支将 F 按原生 2×2 顺序交给冻结 Merger。512×512 图像产生 256 个语言模型视觉 Token；768×768 适配阶段产生 576 个，密集网格为 48×48，见[分辨率适配](#分辨率适配从-512-到-768)。
 - 密集分支直接投影同一个 F，保留 1024 个位置并加入二维位置编码。生成 `<SEG>` 后，六层专家依次读取 Qwen 六个全注意力层的上下文隐藏状态，每层只更新密集查询。默认宽 512，8 个头。
 
 | `--variant` | 读取的 Qwen3.5 层（从 1 计数） | 分割模块 |
@@ -144,6 +144,25 @@ python scripts/train_sft.py --mode train --gpus 1 --micro-batch 4 --chunk 256 --
 指定验证清单后，第 1 步、每个保存间隔及末步让模型自由生成回答和掩码，结果写入 `validation.jsonl`。每个数据集取两种映射中较低的前景网格 IoU，再对数据集求平均来选最佳检查点。另记录两次均正确的前景像素比例、触发率及表格匹配率。这组小样本用于观察训练趋势，正式评测仍需完整验证集。
 
 `checkpoints.json` 记录 `best.folder`、`latest` 和保留步数。先写完新检查点再清理超额的旧检查点，最佳检查点占一个名额。保留 3 份时要预留第 4 份的临时空间。传 `--save-total-limit 0` 关闭数量限制。中断后沿用启动参数并加 `--resume outputs/sft-l40-v1/step-XXXXXX`，将目录名换成 `latest` 的实际值。
+
+### 分辨率适配：从 512 到 768
+
+当前图像按长边等比例缩放后居中补边，不拉伸；限制小目标的是固定的 512 输入和 32×32 网格，而不是长宽比。Qwen3.5-2B 的视觉位置表为 48×48＝2304 个 patch，768×768 正好用满且无需插值；DINOv3 使用 RoPE，可处理该分辨率。此时密集网格为 48×48（2304 个位置），语言分支有 576 个视觉 Token。相对 512，长边线性分辨率提高 1.5 倍；ReasonSeg 原图长边中位数约 2,600，小目标在网格上的占用约提高到 2.25 倍。
+
+DINO V1 的融合、专家、投影和 LoRA 权重形状不依赖网格大小（二维位置编码在运行时按网格生成），因此可从已完成的 512 阶段转移到 768 再以较低学习率适配。`--resize-init` 显式允许这种尺寸变化：
+
+~~~bash
+python scripts/train_sft.py --mode train --gpus 1 --micro-batch 4 --chunk 256 \
+  --recipe configs/train/sft_mixed_768.toml --size 768 --max-seq-len 1152 \
+  --init-from outputs/sft-l40-v1/step-005000 --resize-init \
+  --save-every 100 --save-total-limit 3 \
+  --val-manifest data/val_swap/refcoco.jsonl data/val_swap/reasonseg.jsonl \
+  --output outputs/sft-l40-v2-768
+~~~
+
+`--max-seq-len` 必须覆盖“图像 Token＋提示＋回答”。768 下训练集最长样本约 1,042 个 Token（来自 LLaVA 问答），所以这里用 1,152；512 阶段的 1,024 会拒绝该样本。`sft_mixed_768.toml` 保持相同混合比例，计数取原配方的 30%，对应 1,500 次更新、学习率 5e-5。
+
+换码验证的网格 IoU 在 48×48 上计算，不能和 512 阶段的 32×32 分数直接比较；跨分辨率比较请用 `tools/diagnostics/benchmark.py` 的原始图像分辨率 cIoU/gIoU，该脚本从检查点 `run.json` 读取 `size`。正式评测前固定一份检查点副本，避免被轮换。若 768 的原始分辨率指标明显改善，下一步才值得插值 Qwen 视觉位置表做 1,024 输入（最长训练样本约 1,280 Token，需要 `--max-seq-len` 至少 1,536），或引入 STAMPlus 式高分辨率掩码分支；这两项会显著增加显存和计算。
 
 ### 自定义联合训练清单
 

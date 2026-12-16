@@ -85,7 +85,8 @@ def grid_encoding(side, width):
 
 class DinoSegmenter(nn.Module):
     """One image, unpadded context. Only adapters, experts and optional LoRA train."""
-    def __init__(self, towers, variant, width, lora_rank=0, injection="premerge"):
+    def __init__(self, towers, variant, width, lora_rank=0, injection="premerge",
+                 read_layers=None, lora_targets="qv"):
         super().__init__()
         if variant not in VARIANTS or width % 8 or towers.geometry:
             raise ValueError("DINO V1 requires a DINO variant, width divisible by 8 and no depth")
@@ -95,7 +96,16 @@ class DinoSegmenter(nn.Module):
                      if kind == "full_attention")
         if full != (4, 8, 12, 16, 20, 24):
             raise ValueError(f"Expected Qwen3.5-2B full attention schedule, got {full}")
-        self.read_layers = {"DINO-Base": full[-1:], "DINO-S": full[1::2], "DINO-B": full}[variant]
+        layers = {"DINO-Base": full[-1:], "DINO-S": full[1::2], "DINO-B": full}
+        if read_layers is not None:
+            read_layers = tuple(int(i) for i in read_layers)
+            if (not read_layers or list(read_layers) != sorted(set(read_layers))
+                    or read_layers[0] < 1 or read_layers[-1] > len(cfg.text_config.layer_types)):
+                raise ValueError("read_layers must be strictly increasing LM layer indices in range")
+            layers = read_layers
+        else:
+            layers = layers[variant]
+        self.read_layers = layers
         self.inject_layers = {"premerge": (), "early": (1, 2, 3), "input": (0,), "full": (4, 8, 12)}[injection]
         self.premerge = injection == "premerge"
         if self.premerge != (towers.deferred_merger is not None):
@@ -120,8 +130,16 @@ class DinoSegmenter(nn.Module):
         self.lora = nn.ModuleList()
         if lora_rank:
             for i in full:
-                attn = towers.qwen.model.language_model.layers[i-1].self_attn
-                for linear in (attn.q_proj, attn.v_proj):
+                layer = towers.qwen.model.language_model.layers[i-1]
+                attn = layer.self_attn
+                if lora_targets == "qv":
+                    modules = (attn.q_proj, attn.v_proj)
+                elif lora_targets == "qkvo_mlp":
+                    modules = (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj,
+                               layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj)
+                else:
+                    raise ValueError(f"Unknown LoRA targets: {lora_targets}")
+                for linear in modules:
                     self.lora.append(LowRank(linear, lora_rank))
 
     def align(self, towers, visual):

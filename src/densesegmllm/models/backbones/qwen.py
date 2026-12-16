@@ -50,6 +50,7 @@ def tiny_qwen(attention, vocab, *, dino_v1=False):
 class FrozenTowers:
     def __init__(self, args, device, dtype):
         self.device, self.dtype = device, dtype
+        self.dino_model = getattr(args, "dino_model", "dinov3-vitb16")
         self.grid_size = args.size // 16
         self.grid = torch.tensor([[1, self.grid_size, self.grid_size]], device=device)
         self.dino = self.moge = self.tokenizer = None
@@ -84,7 +85,7 @@ class FrozenTowers:
                     hidden_size=64, intermediate_size=128, num_attention_heads=4,
                     num_hidden_layers=1, patch_size=16, num_register_tokens=2))
             else:
-                self.dino = AutoModel.from_pretrained(Path(args.weights) / "dinov3-vitb16",
+                self.dino = AutoModel.from_pretrained(Path(args.weights) / self.dino_model,
                                                        dtype=dtype, local_files_only=True)
             self.dino.to(device, dtype).eval().requires_grad_(False)
         self.geometry = args.variant in ("B2", "B4")

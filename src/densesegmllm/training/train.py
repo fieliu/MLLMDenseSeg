@@ -32,7 +32,14 @@ def options():
     p.add_argument("--variant", choices=("B0", "B1", "B2", "B4", *VARIANTS), default="DINO-B")
     p.add_argument("--mapping", choices=("fixed", "swap", "random", "rules"), default="fixed")
     p.add_argument("--injection", choices=("premerge", "early", "input", "full"), default="premerge")
+    p.add_argument("--dino-model", default="dinov3-vitb16",
+                   help="DINOv3 directory name under --weights (e.g. dinov3-vitl16)")
+    p.add_argument("--read-layers", help="Comma-separated 1-based LM layers read by dense blocks")
+    p.add_argument("--lora-targets", choices=("qv", "qkvo_mlp"), default="qv",
+                   help="LoRA targets on the six full-attention layers")
     p.add_argument("--init-from", type=Path)
+    p.add_argument("--resize-init", action="store_true",
+                   help="Allow --init-from to change the image/grid size for DINO V1")
     p.add_argument("--text-weight", type=float, default=1.)
     p.add_argument("--lora-rank", type=int, default=0)
     p.add_argument("--lora-lr", type=float, default=5e-5)
@@ -70,6 +77,18 @@ def options():
         p.set_defaults(**train)
     args = p.parse_args()
     args.sources = spec["source"] if recipe else None
+    if args.read_layers:
+        try:
+            values = [int(x) for x in args.read_layers.split(",") if x.strip()]
+        except ValueError:
+            p.error("--read-layers expects comma-separated integers")
+        if not values or values != sorted(set(values)) or values[0] < 1 or values[-1] > 24:
+            p.error("--read-layers must be strictly increasing, within 1..24")
+        args.read_layers = tuple(values)
+    else:
+        args.read_layers = None
+    if args.lora_targets != "qv" and not args.lora_rank:
+        p.error("--lora-targets requires --lora-rank")
     if args.save_total_limit < 0 or (args.val_manifest and args.save_total_limit == 1):
         p.error("Use a nonnegative limit and allow at least two slots with validation")
     if args.val_manifest:
@@ -84,6 +103,8 @@ def options():
         p.error("Choose --manifest, --recipe or --smoke. Recipes support --smoke.")
     if (args.fsdp2 or recipe or args.lora_rank or args.init_from or args.mapping == "rules") and args.variant not in VARIANTS:
         p.error("Recipes, LoRA and stage transfers are for DINO V1")
+    if args.resize_init and not args.init_from:
+        p.error("--resize-init requires --init-from")
     if args.lora_rank < 0 or args.lora_lr <= 0 or args.text_weight < 0 or not 0 < args.warmup < 1:
         p.error("Invalid LoRA, warmup or text loss setting")
     if args.sources and not args.text_weight and any(s["task"] != "seg" for s in args.sources):
@@ -154,7 +175,7 @@ def main():
         dataset = SegmentationData(args.manifest, args.size, args.mapping, args.seed)
     config = json.loads(json.dumps(vars(args), default=str))
     config["world_size"] = acc.num_processes
-    for key in ("resume", "output", "save_every", "save_total_limit", "init_from", "recipe"):
+    for key in ("resume", "output", "save_every", "save_total_limit", "init_from", "resize_init", "recipe"):
         config.pop(key)
     if not args.val_manifest:
         config.pop("val_manifest")
@@ -174,6 +195,9 @@ def main():
         state["config"].setdefault("linear_patches", False)
         if v1:
             state["config"].setdefault("max_seq_len", 1024)
+            state["config"].setdefault("dino_model", "dinov3-vitb16")
+            state["config"].setdefault("read_layers", None)
+            state["config"].setdefault("lora_targets", "qv")
         if state["config"] != config:
             raise ValueError("Resume requires the original data, model and schedule settings")
         start = state["step"]
