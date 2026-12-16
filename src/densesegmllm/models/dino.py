@@ -129,16 +129,24 @@ class DinoSegmenter(nn.Module):
         self.project = nn.Sequential(nn.Linear(width, language), nn.RMSNorm(language, eps=1e-6))
         self.lora = nn.ModuleList()
         if lora_rank:
-            for i in full:
-                layer = towers.qwen.model.language_model.layers[i-1]
-                attn = layer.self_attn
-                if lora_targets == "qv":
-                    modules = (attn.q_proj, attn.v_proj)
-                elif lora_targets == "qkvo_mlp":
-                    modules = (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj,
+            if lora_targets not in ("qv", "qkvo_mlp", "all"):
+                raise ValueError(f"Unknown LoRA targets: {lora_targets}")
+            for i, kind in enumerate(cfg.text_config.layer_types, 1):
+                if kind == "full_attention":
+                    layer = towers.qwen.model.language_model.layers[i-1]
+                    attn = layer.self_attn
+                    if lora_targets == "qv":
+                        modules = (attn.q_proj, attn.v_proj)
+                    else:
+                        modules = (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj,
+                                   layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj)
+                elif lora_targets == "all":
+                    layer = towers.qwen.model.language_model.layers[i-1]
+                    attn = layer.linear_attn
+                    modules = (attn.out_proj, attn.in_proj_qkv, attn.in_proj_z,
                                layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj)
                 else:
-                    raise ValueError(f"Unknown LoRA targets: {lora_targets}")
+                    continue
                 for linear in modules:
                     self.lora.append(LowRank(linear, lora_rank))
 

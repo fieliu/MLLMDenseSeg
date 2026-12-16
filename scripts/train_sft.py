@@ -34,6 +34,8 @@ def command(args):
         cmd.extend(["--read-layers", args.read_layers])
     if args.lora_targets != "qv":
         cmd.extend(["--lora-targets", args.lora_targets])
+    if args.unfreeze_vision:
+        cmd.extend(["--unfreeze-vision", "--backbone-lr", str(args.backbone_lr)])
     if args.max_seq_len:
         cmd.extend(["--max-seq-len", str(args.max_seq_len)])
     if args.init_from:
@@ -68,7 +70,10 @@ def main():
     p.add_argument("--width", type=int, help="Dense expert width; default 512")
     p.add_argument("--dino-model", default="dinov3-vitb16", help="DINOv3 directory under weights")
     p.add_argument("--read-layers", help="Comma-separated 1-based LM layers read by dense blocks")
-    p.add_argument("--lora-targets", choices=("qv", "qkvo_mlp"), default="qv")
+    p.add_argument("--lora-targets", choices=("qv", "qkvo_mlp", "all"), default="qv")
+    p.add_argument("--unfreeze-vision", action="store_true",
+                   help="Train Qwen visual tower and merger (single process)")
+    p.add_argument("--backbone-lr", type=float, default=2e-5)
     p.add_argument("--max-seq-len", type=int, help="Prompt, image tokens and answer combined")
     p.add_argument("--save-every", type=int, default=100)
     p.add_argument("--save-total-limit", type=int, default=3)

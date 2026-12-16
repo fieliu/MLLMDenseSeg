@@ -88,6 +88,10 @@ class FrozenTowers:
                 self.dino = AutoModel.from_pretrained(Path(args.weights) / self.dino_model,
                                                        dtype=dtype, local_files_only=True)
             self.dino.to(device, dtype).eval().requires_grad_(False)
+        if getattr(args, "unfreeze_vision", False):
+            self.qwen.model.visual.requires_grad_(True)
+            if self.deferred_merger is not None:
+                self.deferred_merger.requires_grad_(True)
         self.geometry = args.variant in ("B2", "B4")
         if self.geometry and not args.smoke:
             from moge.model.v2 import MoGeModel
@@ -115,8 +119,9 @@ class FrozenTowers:
             raise ValueError("Invalid class codes or image placeholder count")
         return torch.tensor([ids], device=self.device), torch.tensor([codes], device=self.device)
 
-    @torch.no_grad()
     def extract(self, rgb):
+        # Keep the graph when the visual tower is unfrozen; frozen weights still
+        # produce no graph because no input requires grad.
         s = self.grid_size
         images = list(rgb.unbind()) if rgb.ndim == 4 else [rgb]
         b = len(images)

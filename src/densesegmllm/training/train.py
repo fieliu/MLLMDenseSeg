@@ -35,8 +35,12 @@ def options():
     p.add_argument("--dino-model", default="dinov3-vitb16",
                    help="DINOv3 directory name under --weights (e.g. dinov3-vitl16)")
     p.add_argument("--read-layers", help="Comma-separated 1-based LM layers read by dense blocks")
-    p.add_argument("--lora-targets", choices=("qv", "qkvo_mlp"), default="qv",
-                   help="LoRA targets on the six full-attention layers")
+    p.add_argument("--lora-targets", choices=("qv", "qkvo_mlp", "all"), default="qv",
+                   help="LoRA targets: qv/qkvo_mlp on full-attention layers, or all 24 layers")
+    p.add_argument("--unfreeze-vision", action="store_true",
+                   help="Train the Qwen visual tower and merger (single process only)")
+    p.add_argument("--backbone-lr", type=float, default=2e-5,
+                   help="Learning rate for the unfrozen visual tower and merger")
     p.add_argument("--init-from", type=Path)
     p.add_argument("--resize-init", action="store_true",
                    help="Allow --init-from to change the image/grid size for DINO V1")
@@ -89,6 +93,12 @@ def options():
         args.read_layers = None
     if args.lora_targets != "qv" and not args.lora_rank:
         p.error("--lora-targets requires --lora-rank")
+    if args.unfreeze_vision and args.fsdp2:
+        p.error("--unfreeze-vision is not supported with FSDP2")
+    if args.unfreeze_vision and args.variant not in VARIANTS:
+        p.error("--unfreeze-vision is for DINO V1")
+    if args.backbone_lr <= 0:
+        p.error("--backbone-lr must be positive")
     if args.save_total_limit < 0 or (args.val_manifest and args.save_total_limit == 1):
         p.error("Use a nonnegative limit and allow at least two slots with validation")
     if args.val_manifest:
@@ -158,6 +168,8 @@ def main():
     v1 = args.variant in VARIANTS
     has_qa = any(s["task"] == "qa" for s in args.sources or [])
     acc = Accelerator(mixed_precision=args.precision)
+    if args.unfreeze_vision and acc.num_processes != 1:
+        raise ValueError("--unfreeze-vision currently requires a single process")
     if acc.distributed_type not in (DistributedType.NO, DistributedType.MULTI_GPU, DistributedType.MULTI_CPU):
         raise ValueError("Use torchrun with DDP or --fsdp2, without external sharding plugins")
     args.accum = accumulation(args.global_batch, args.accum, acc.num_processes, args.micro_batch)
@@ -198,6 +210,8 @@ def main():
             state["config"].setdefault("dino_model", "dinov3-vitb16")
             state["config"].setdefault("read_layers", None)
             state["config"].setdefault("lora_targets", "qv")
+            state["config"].setdefault("unfreeze_vision", False)
+            state["config"].setdefault("backbone_lr", 2e-5)
         if state["config"] != config:
             raise ValueError("Resume requires the original data, model and schedule settings")
         start = state["step"]
@@ -224,6 +238,16 @@ def main():
                    peak_lr=args.lr)]
     if args.lora_rank:
         groups.append(dict(params=list(net.lora.parameters()), peak_lr=args.lora_lr))
+    backbone = []
+    if args.unfreeze_vision:
+        backbone = [p for p in towers.qwen.parameters() if p.requires_grad]
+        if towers.deferred_merger is not None:
+            backbone += [p for p in towers.deferred_merger.parameters() if p.requires_grad]
+        if not backbone:
+            raise ValueError("--unfreeze-vision found no trainable visual parameters")
+        groups.append(dict(params=backbone, peak_lr=args.backbone_lr))
+    if v1:
+        acc.print(f"backbone_trainable={sum(p.numel() for p in backbone):,}")
     optimizer = torch.optim.AdamW(groups, lr=args.lr, weight_decay=.01,
                                   fused=device.type == "cuda" and not args.fsdp2)
     if not args.fsdp2:
@@ -269,7 +293,8 @@ def main():
                         loss, stats = legacy_step(net, towers, sample, args.chunk)
                 acc.backward(loss)
                 if last:
-                    norm = clip_shards(net) if args.fsdp2 else acc.clip_grad_norm_(net.parameters(), 1.)
+                    norm = clip_shards(net) if args.fsdp2 else acc.clip_grad_norm_(
+                        list(net.parameters()) + backbone, 1.)
                     if not torch.isfinite(norm):
                         raise FloatingPointError(f"Non-finite gradient at step {step}")
                     optimizer.step()
