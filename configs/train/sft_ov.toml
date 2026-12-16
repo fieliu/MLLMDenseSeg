@@ -1,0 +1,96 @@
+# P0-a: V1 architecture, open-vocabulary task reconstruction only.
+# COCO-Stuff budget is 72k of the 160k mix:
+#   full echo 12k, partial 14k, random negative 16k, hard negative 12k,
+#   empty 10k, discover 8k.
+# All other sources stay at the V1 recipe so the comparison against V1 is
+# data-only. Candidate filtering (F) and target boxes are the next stage.
+[train]
+steps = 5000
+global_batch = 32
+lr = 0.0001
+warmup = 0.03
+text_weight = 1.0
+lora_rank = 8
+lora_lr = 0.00005
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcoco/index.json"
+count = 16000
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcoco+/index.json"
+count = 16000
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refcocog/index.json"
+count = 16000
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/refclef/index.json"
+count = 12000
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/sft/echo/index.json"
+count = 12000
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/sft/partial/index.json"
+count = 14000
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/sft/negative/index.json"
+count = 16000
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/sft/hard_negative/index.json"
+count = 12000
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/sft/empty/index.json"
+count = 10000
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/sft/discover/index.json"
+count = 8000
+mapping = "rules"
+
+[[source]]
+task = "seg"
+manifest = "data/vlm/reasonseg/index.json"
+count = 3600
+mapping = "rules"
+echo = true
+
+[[source]]
+task = "seg"
+manifest = "data/sft/reason/index.json"
+count = 400
+mapping = "rules"
+
+[[source]]
+task = "qa"
+manifest = "data/sft/llava/index.json"
+count = 24000
