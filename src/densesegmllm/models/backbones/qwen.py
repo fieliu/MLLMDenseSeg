@@ -94,12 +94,13 @@ class FrozenTowers:
             if self.deferred_merger is not None:
                 self.deferred_merger.requires_grad_(True)
         self.depth = getattr(args, "depth", False)
+        self.depth_model_name = getattr(args, "depth_model", "depth-anything-v2-small")
         self.geometry = self.depth or getattr(args, "geometry", False) or args.variant in ("B2", "B4")
         if self.geometry and not args.smoke:
             if self.depth:
                 from transformers import AutoModelForDepthEstimation
                 self.depth_model = AutoModelForDepthEstimation.from_pretrained(
-                    Path(args.weights) / "depth-anything-v2-small",
+                    Path(args.weights) / self.depth_model_name,
                     local_files_only=True).to(device).eval().requires_grad_(False)
             else:
                 from moge.model.v2 import MoGeModel

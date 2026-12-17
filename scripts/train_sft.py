@@ -43,7 +43,7 @@ def command(args):
     if args.geometry:
         cmd.append("--geometry")
     if args.depth:
-        cmd.append("--depth")
+        cmd.extend(["--depth", "--depth-model", args.depth_model])
     if args.focus:
         cmd.append("--focus")
     if args.max_seq_len:
@@ -88,6 +88,7 @@ def main():
     p.add_argument("--lora-dino", action="store_true", help="LoRA on the DINOv3 backbone")
     p.add_argument("--geometry", action="store_true", help="MoGe depth/point geometry with spatial fusion")
     p.add_argument("--depth", action="store_true", help="Depth Anything V2 depth as the geometry prior")
+    p.add_argument("--depth-model", default="depth-anything-v2-small", help="Depth Anything directory under --weights")
     p.add_argument("--focus", action="store_true", help="Marker-hidden focus-to-heatmap interaction")
     p.add_argument("--max-seq-len", type=int, help="Prompt, image tokens and answer combined")
     p.add_argument("--save-every", type=int, default=100)

@@ -49,6 +49,8 @@ def options():
                    help="Use MoGe depth/point geometry with spatial fusion")
     p.add_argument("--depth", action="store_true",
                    help="Use Depth Anything V2 depth as the geometry prior")
+    p.add_argument("--depth-model", default="depth-anything-v2-small",
+                   help="Depth Anything directory name under --weights")
     p.add_argument("--focus", action="store_true",
                    help="Enable marker-hidden focus-to-heatmap interaction in dense experts")
     p.add_argument("--init-from", type=Path)
@@ -230,6 +232,7 @@ def main():
             state["config"].setdefault("lora_dino", False)
             state["config"].setdefault("geometry", False)
             state["config"].setdefault("depth", False)
+            state["config"].setdefault("depth_model", "depth-anything-v2-small")
             state["config"].setdefault("focus", False)
         if state["config"] != config:
             raise ValueError("Resume requires the original data, model and schedule settings")
