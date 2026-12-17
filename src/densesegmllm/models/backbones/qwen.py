@@ -2,6 +2,7 @@
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from transformers import (AutoModel, AutoTokenizer, DINOv3ViTConfig, Qwen3_5Config,
                           Qwen3_5ForConditionalGeneration)
 from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
@@ -53,7 +54,7 @@ class FrozenTowers:
         self.dino_model = getattr(args, "dino_model", "dinov3-vitb16")
         self.grid_size = args.size // 16
         self.grid = torch.tensor([[1, self.grid_size, self.grid_size]], device=device)
-        self.dino = self.moge = self.tokenizer = None
+        self.dino = self.moge = self.depth_model = self.tokenizer = None
         if args.smoke:
             self.qwen = tiny_qwen(args.attention, args.smoke_vocab,
                                   dino_v1=args.variant.startswith("DINO-"))
@@ -92,11 +93,18 @@ class FrozenTowers:
             self.qwen.model.visual.requires_grad_(True)
             if self.deferred_merger is not None:
                 self.deferred_merger.requires_grad_(True)
-        self.geometry = args.variant in ("B2", "B4")
+        self.depth = getattr(args, "depth", False)
+        self.geometry = self.depth or getattr(args, "geometry", False) or args.variant in ("B2", "B4")
         if self.geometry and not args.smoke:
-            from moge.model.v2 import MoGeModel
-            path = Path(args.weights) / "moge-2-vits-normal" / "model.pt"
-            self.moge = MoGeModel.from_pretrained(str(path)).to(device).eval().requires_grad_(False)
+            if self.depth:
+                from transformers import AutoModelForDepthEstimation
+                self.depth_model = AutoModelForDepthEstimation.from_pretrained(
+                    Path(args.weights) / "depth-anything-v2-small",
+                    local_files_only=True).to(device).eval().requires_grad_(False)
+            else:
+                from moge.model.v2 import MoGeModel
+                path = Path(args.weights) / "moge-2-vits-normal" / "model.pt"
+                self.moge = MoGeModel.from_pretrained(str(path)).to(device).eval().requires_grad_(False)
 
     def encode(self, prompt, symbols):
         count = self.grid_size ** 2 // 4
@@ -125,8 +133,6 @@ class FrozenTowers:
         s = self.grid_size
         images = list(rgb.unbind()) if rgb.ndim == 4 else [rgb]
         b = len(images)
-        if self.geometry and rgb.ndim != 3:
-            raise ValueError("Geometry requires one unbatched image")
         inp = self.processor(images=images, do_resize=False, do_rescale=False, return_tensors="pt")
         if inp.image_grid_thw.tolist() != [[1, s, s]] * b:
             raise ValueError("Expected square images with 16-pixel patches")
@@ -143,14 +149,36 @@ class FrozenTowers:
         features = torch.cat((pre, d[:, 1 + self.dino.config.num_register_tokens:]), -1)
         stats = None
         if self.geometry:
-            if self.moge is None:
-                # Smoke fixture only. Never substitute synthetic depth for missing real weights.
-                xyz = torch.cat((rgb[:2], 1 + rgb[2:]), 0).permute(1, 2, 0)
-                valid = torch.ones_like(xyz[..., 0], dtype=torch.bool)
+            if self.depth_model is not None:
+                rgb_b = rgb.unsqueeze(0) if rgb.ndim == 3 else rgb
+                x = F.interpolate(rgb_b, size=(518, 518), mode="bilinear", align_corners=False)
+                mean = x.new_tensor([.485, .456, .406])[:, None, None]
+                std = x.new_tensor([.229, .224, .225])[:, None, None]
+                with torch.no_grad():
+                    pred = self.depth_model(pixel_values=((x - mean) / std).to(self.dtype)).predicted_depth
+                depth = pred.float()
+                scale = depth.flatten(1).median(1).values.clamp_min(1e-6)
+                z = depth / scale[:, None, None]
+                h, w = z.shape[-2:]
+                yy, xx = torch.meshgrid(
+                    torch.linspace(-1, 1, h, device=z.device),
+                    torch.linspace(-1, 1, w, device=z.device), indexing="ij")
+                xyz = torch.stack((xx.expand_as(z), yy.expand_as(z), z), -1)
+                valid = torch.ones_like(z, dtype=torch.bool)
+                stats = point_stats(xyz, valid, s)
             else:
-                result = self.moge.infer(rgb, num_tokens=1200, force_projection=True, apply_mask=True)
-                xyz, valid = result["points"], result["mask"]
-            stats = point_stats(xyz[None], valid[None], s)
+                batch_images = [rgb] if rgb.ndim == 3 else list(rgb.unbind())
+                rows = []
+                for image in batch_images:
+                    if self.moge is None:
+                        # Smoke fixture only. Never substitute synthetic depth for missing real weights.
+                        xyz = torch.cat((image[:2], 1 + image[2:]), 0).permute(1, 2, 0)
+                        valid = torch.ones_like(xyz[..., 0], dtype=torch.bool)
+                    else:
+                        result = self.moge.infer(image, num_tokens=1200, force_projection=True, apply_mask=True)
+                        xyz, valid = result["points"], result["mask"]
+                    rows.append(point_stats(xyz[None], valid[None], s))
+                stats = torch.cat(rows, 0)
         return features.float(), None if self.deferred_merger is not None else vis.pooler_output, stats
 
     def merge_fused(self, fused):

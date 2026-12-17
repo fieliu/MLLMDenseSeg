@@ -112,7 +112,8 @@ def build_model(towers, args):
                          getattr(args, "read_layers", None),
                          getattr(args, "lora_targets", "qv"),
                          getattr(args, "lora_vision", False),
-                         getattr(args, "lora_dino", False))
+                         getattr(args, "lora_dino", False),
+                         getattr(args, "focus", False))
 
 
 def initialize(model, folder, args):

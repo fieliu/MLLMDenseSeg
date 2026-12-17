@@ -7,7 +7,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from ..data.rules import MARKER
-from .geometry.spatial import pool_grid
+from .geometry.spatial import SpatialFusion, pool_grid
 from .heads.vocabulary import full_vocab_predict
 
 
@@ -86,10 +86,11 @@ def grid_encoding(side, width):
 class DinoSegmenter(nn.Module):
     """One image, unpadded context. Only adapters, experts and optional LoRA train."""
     def __init__(self, towers, variant, width, lora_rank=0, injection="premerge",
-                 read_layers=None, lora_targets="qv", lora_vision=False, lora_dino=False):
+                 read_layers=None, lora_targets="qv", lora_vision=False, lora_dino=False,
+                 focus=False):
         super().__init__()
-        if variant not in VARIANTS or width % 8 or towers.geometry:
-            raise ValueError("DINO V1 requires a DINO variant, width divisible by 8 and no depth")
+        if variant not in VARIANTS or width % 8:
+            raise ValueError("DINO V1 requires a DINO variant and width divisible by 8")
         cfg = towers.qwen.config
         language = cfg.text_config.hidden_size
         full = tuple(i for i, kind in enumerate(cfg.text_config.layer_types, 1)
@@ -124,6 +125,15 @@ class DinoSegmenter(nn.Module):
             self.inject = nn.ModuleList(nn.Linear(width, language) for _ in self.inject_layers)
             self.scales = nn.Parameter(torch.full((len(self.inject_layers),), 0.02))
         self.register_buffer("position", grid_encoding(towers.grid_size, width), persistent=False)
+        self.spatial = SpatialFusion(towers.grid_size, width, False) if towers.geometry else None
+        self.focus = None
+        if focus:
+            # CoPRS-style focus query: the marker hidden state (last token) produces
+            # a spatial gate over the detail grid. It interacts with the dense experts.
+            self.focus = nn.Sequential(nn.LayerNorm(language), nn.Linear(language, width),
+                                       nn.GELU(), nn.Linear(width, width))
+            self.heat_proj = nn.Linear(width, width, bias=False)
+            self.heat_scale = nn.Parameter(torch.tensor(0.02))
         self.blocks = nn.ModuleList(DenseBlock(width, language, baseline=variant == "DINO-Base")
                                     for _ in self.read_layers)
         self.project = nn.Sequential(nn.Linear(width, language), nn.RMSNorm(language, eps=1e-6))
@@ -167,18 +177,23 @@ class DinoSegmenter(nn.Module):
                         self.lora.append(LowRank(linear, lora_rank))
 
     def align(self, towers, visual):
-        pre, merged, _ = visual
+        pre, merged, stats = visual
         if self.premerge:
             # Share one high-resolution grid. Only the language path reduces resolution.
             fused = pre[..., :self.q_dim] + self.scales * self.d_align(pre[..., self.q_dim:])
-            return self.q_align(fused) + self.position, towers.merge_fused(fused), {}
-        q = self.q_align(pre[..., :self.q_dim])
-        d = self.d_align(pre[..., self.q_dim:])
-        fine = self.fuse(torch.cat((q, d), dim=-1))
-        pooled = pool_grid(fine)
-        residuals = {i: layer(pooled) * self.scales[j] for j, (i, layer)
-                     in enumerate(zip(self.inject_layers, self.inject))}
-        return fine + self.position, merged, residuals
+            fine = self.q_align(fused) + self.position
+            merged = towers.merge_fused(fused)
+            residuals = {}
+        else:
+            q = self.q_align(pre[..., :self.q_dim])
+            d = self.d_align(pre[..., self.q_dim:])
+            fine = self.fuse(torch.cat((q, d), dim=-1)) + self.position
+            pooled = pool_grid(fine)
+            residuals = {i: layer(pooled) * self.scales[j] for j, (i, layer)
+                         in enumerate(zip(self.inject_layers, self.inject))}
+        if self.spatial is not None:
+            fine = self.spatial(fine, stats)
+        return fine, merged, residuals
 
     def _language(self, towers, ids, merged, residuals, *, cache=None, generate=False, mask=None):
         # Only prefill contains image tokens. Incremental decoding reuses Qwen's cache.
@@ -222,6 +237,14 @@ class DinoSegmenter(nn.Module):
 
     def readout(self, fine, states, mask=None):
         context_mask = mask[:, None, None, :].bool() if mask is not None else None
+        if self.focus is not None and states:
+            # The marker / answer ends the sequence, so its last hidden state is
+            # the focus token. Use it as a query over the detail grid.
+            query = self.focus(states[-1][:, -1])
+            query = F.normalize(query, dim=-1, eps=1e-6)
+            heat = (F.normalize(fine, dim=-1, eps=1e-6) * query[:, None]).sum(-1)
+            heat = torch.sigmoid(heat / fine.size(-1) ** 0.5)
+            fine = fine + self.heat_scale * heat[..., None] * self.heat_proj(fine)
         for block, state in zip(self.blocks, states):
             fine = block(fine, state, context_mask)
         return self.project(fine)

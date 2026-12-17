@@ -45,6 +45,12 @@ def options():
                    help="Add LoRA to Qwen visual blocks and merger")
     p.add_argument("--lora-dino", action="store_true",
                    help="Add LoRA to the DINOv3 backbone")
+    p.add_argument("--geometry", action="store_true",
+                   help="Use MoGe depth/point geometry with spatial fusion")
+    p.add_argument("--depth", action="store_true",
+                   help="Use Depth Anything V2 depth as the geometry prior")
+    p.add_argument("--focus", action="store_true",
+                   help="Enable marker-hidden focus-to-heatmap interaction in dense experts")
     p.add_argument("--init-from", type=Path)
     p.add_argument("--resize-init", action="store_true",
                    help="Allow --init-from to change the image/grid size for DINO V1")
@@ -105,6 +111,8 @@ def options():
         p.error("--backbone-lr must be positive")
     if (args.lora_vision or args.lora_dino) and not args.lora_rank:
         p.error("--lora-vision/--lora-dino require --lora-rank")
+    if args.focus and args.variant not in VARIANTS:
+        p.error("--focus is for DINO V1")
     if args.save_total_limit < 0 or (args.val_manifest and args.save_total_limit == 1):
         p.error("Use a nonnegative limit and allow at least two slots with validation")
     if args.val_manifest:
@@ -220,6 +228,9 @@ def main():
             state["config"].setdefault("backbone_lr", 2e-5)
             state["config"].setdefault("lora_vision", False)
             state["config"].setdefault("lora_dino", False)
+            state["config"].setdefault("geometry", False)
+            state["config"].setdefault("depth", False)
+            state["config"].setdefault("focus", False)
         if state["config"] != config:
             raise ValueError("Resume requires the original data, model and schedule settings")
         start = state["step"]
